@@ -1,0 +1,91 @@
+/// Lays commits out in lanes: one column per line of history.
+namespace bloodline
+
+/// Lane colors repeat after this many.
+pub const LANE_COLORS: u8 = 8
+const MAX_LANES: u64 = 4096
+
+/// Fills `lane`, `color`, `parents` and `edges`. `raw` holds the parents' keys in row order.
+///
+/// Each open lane waits for one commit. A commit takes the first lane waiting for it, closes any
+/// others, and hands its lane to its first parent. A lane keeps its column until it closes, so
+/// lines never wander sideways.
+pub fn layout(mut h: History, raw: Vec<u64>) {
+    let want: Vec<u64> = []
+    let open: Vec<bool> = []
+    let colors: Vec<u8> = []
+    let next_color: u8 = 0
+    h.parents.reserve(raw.len())
+    h.edge_at.reserve(h.rows.len() + 1)
+    for k in raw { h.parents.push(h.index.get_cloned(k) ?? NO_ROW) }
+    for i in 0..h.rows.len() {
+        h.edge_at.push(h.edges.len().to_u32())
+        let key = sha_key(h.text, h.rows[i].sha.to_u64())
+        let lane = want.len()
+        for l in 0..want.len() {
+            if open[l] && want[l] == key { lane = l; break }
+        }
+        let had_child = lane < want.len()
+        if !had_child {
+            lane = free_lane(open)
+            next_color = take_lane(mut want, mut open, mut colors, lane, key, next_color)
+        }
+        let color = colors[lane]
+        for l in 0..want.len() {
+            if !open[l] { continue }
+            if want[l] == key {
+                if l != lane || had_child { h.edges.push(Edge { kind: .Into, lane: l.to_u16(), color: colors[l] }) }
+                open[l] = false
+            } else {
+                h.edges.push(Edge { kind: .Through, lane: l.to_u16(), color: colors[l] })
+            }
+        }
+        h.rows[i].lane = lane.to_u16()
+        h.rows[i].color = color
+        for p in h.rows[i].par0.to_u64()..h.rows[i].par1.to_u64() {
+            let pk = raw[p]
+            let to = want.len()
+            for l in 0..want.len() {
+                if open[l] && want[l] == pk { to = l; break }
+            }
+            if to == want.len() {
+                if p == h.rows[i].par0.to_u64() {
+                    to = lane
+                    want[to] = pk
+                    open[to] = true
+                } else {
+                    to = free_lane(open)
+                    if to >= MAX_LANES { continue }
+                    next_color = take_lane(mut want, mut open, mut colors, to, pk, next_color)
+                }
+            }
+            h.edges.push(Edge { kind: .Out, lane: to.to_u16(), color: if to == lane { color } else { colors[to] } })
+        }
+        h.lanes = std.num.max(h.lanes, want.len())
+        while want.len() > 0 && !open[want.len() - 1] {
+            let _ = want.pop() ?? 0
+            let _ = open.pop() ?? false
+            let _ = colors.pop() ?? 0
+        }
+    }
+    h.edge_at.push(h.edges.len().to_u32())
+}
+
+fn free_lane(open: Vec<bool>) -> u64 {
+    for l in 0..open.len() { if !open[l] { return l } }
+    open.len()
+}
+
+/// Opens `lane` waiting for `key` and returns the next color to hand out.
+fn take_lane(mut want: Vec<u64>, mut open: Vec<bool>, mut colors: Vec<u8>, lane: u64, key: u64, color: u8) -> u8 {
+    if lane == want.len() {
+        want.push(key)
+        open.push(true)
+        colors.push(color)
+    } else {
+        want[lane] = key
+        open[lane] = true
+        colors[lane] = color
+    }
+    (color + 1) % LANE_COLORS
+}

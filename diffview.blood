@@ -1,0 +1,176 @@
+/// The file comparison under the commit list.
+namespace bloodline
+
+const DIFF_BG: u32 = 0x0F131B
+
+fn mono_diff() -> ui.Font { mono(12.0) }
+
+/// Tabs as four spaces, and nothing past what a line can show.
+fn plain(text: str) -> str {
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len, 1200))
+    let t: [u8] = text
+    if std.text.find_byte_in(text, 0, end, '\t') == end { return text[0..end].clone() }
+    let out = ""
+    let from: u64 = 0
+    for i in 0..end {
+        if t[i] == '\t' {
+            out.push(text[from..i])
+            out.push("    ")
+            from = i + 1
+        }
+    }
+    out.push(text[from..end])
+    out
+}
+
+fn diff_view(mut v: ui.View<Msg>, a: App, w: f32) {
+    let st = pane_style(mut v, rgb(DIFF_BG))
+    v.col("diff", ui.Box { style: st, w: .Fill, h: px(a.diff_h()) }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("bar", ui.Box { style: bar, w: .Fill, h: px(40.0), gap: 4.0, align: .Center }) { mut v =>
+            fill(mut v, 0.0, 0.0, w, 1.0, 0.0, rgb(LINE))
+            fill(mut v, 0.0, 39.0, w, 1.0, 0.0, rgb(LINE))
+            let path = if a.target.old_path != "" && a.target.old_path != a.target.path { "${a.target.old_path}  →  ${a.target.path}" } else { a.target.path.clone() }
+            let shown = fit(mut v, path, w - 260.0, medium(12.5))
+            let pw = v.measure_text(shown, medium(12.5))
+            ink(mut v, shown, 16.0, 0.0, pw + 4.0, 40.0, medium(12.5), rgb(TEXT))
+            if a.diff_ready {
+                let sw = stat_w(mut v, a.diff.adds, a.diff.dels)
+                stat(mut v, a.diff.adds, a.diff.dels, 30.0 + pw + sw, 0.0, 40.0)
+            }
+            v.space()
+            icon_tap(mut v, "prev", "Previous file", I_UP, 28.0, .NextFile { by: -1 })
+            icon_tap(mut v, "next", "Next file", I_DOWN, 28.0, .NextFile { by: 1 })
+            icon_tap(mut v, "close", "Close", I_CLOSE, 28.0, .CloseDiff)
+        }
+        if !a.diff_ready { return }
+        if a.diff.binary || a.diff.lines.is_empty() {
+            v.col("note", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let st = v.style(ui.Style { font: sans(13.0), color: .Some(rgb(MUTED)) })
+                v.text("t", if a.diff.binary { "This is a binary file." } else { "Nothing changed inside the file." }, st)
+            }
+            return
+        }
+        let cell = v.measure_text("0000000000", mono_diff()) / 10.0
+        let most: u32 = 0
+        for l in a.diff.lines { most = std.num.max(most, std.num.max(l.old_no, l.new_no)) }
+        let gutter = std.f32.ceil(cell * std.num.max("${most}".len, 3).to_f32()) + 14.0
+        rows(mut v, "lines", a, .Diff, NO_TICKS) { mut v, i => diff_line(mut v, a, i, w - BAR_W, cell, gutter) }
+    }
+}
+
+fn diff_line(mut v: ui.View<Msg>, a: App, i: u64, w: f32, cell: f32, gutter: f32) {
+    let l = a.diff.lines[i]
+    let raw = a.diff.text[l.from.to_u64()..l.to.to_u64()].clone()
+    let (bg, side) = match l.kind {
+        .Add => (tint(DIFF_BG, rgb(GREEN), 0.13), rgb(GREEN)), .Del => (tint(DIFF_BG, rgb(RED), 0.14), rgb(RED))
+        .Hunk => (tint(DIFF_BG, rgb(BLUE), 0.08), rgb(BLUE)), .Context | .Note => (rgb(DIFF_BG), rgb(FAINT))
+    }
+    let st = v.style(ui.Style { bg: .Some(bg), clip_children: true })
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(LINE_H) }) { mut v =>
+        let f = mono_diff()
+        let right = ui.Font { align: .Right, ..mono(11.0) }
+        let no = if l.kind is .Context { rgb(FAINT).with_alpha(0.8) } else { side.with_alpha(0.75) }
+        if l.kind is .Hunk || l.kind is .Note {
+            ink(mut v, fit(mut v, plain(raw), w - 32.0, f), 16.0, 0.0, w - 24.0, LINE_H, f, if l.kind is .Hunk { rgb(BLUE).with_alpha(0.85) } else { rgb(MUTED) })
+            return
+        }
+        if !(l.kind is .Context) { fill(mut v, 0.0, 0.0, 3.0, LINE_H, 0.0, side) }
+        if l.old_no > 0 { ink(mut v, "${l.old_no}", 0.0, 0.0, gutter, LINE_H, right, no) }
+        if l.new_no > 0 { ink(mut v, "${l.new_no}", gutter, 0.0, gutter, LINE_H, right, no) }
+        v.spacer("gutter", px(gutter * 2.0 + 14.0), .Fill)
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("code", ui.Box { style: clip, w: .Fill, h: .Fill }) { mut v =>
+            let text = plain(raw)
+            // The part that differs from the line it replaced stands out.
+            if changed_span(a.diff, i) is .Some((from, to)) {
+                let x0 = std.text.char_count(plain(raw[0..from])).to_f32() * cell - a.diff_x
+                let x1 = std.text.char_count(plain(raw[0..to])).to_f32() * cell - a.diff_x
+                fill(mut v, std.num.max(x0, 0.0), 1.0, x1 - std.num.max(x0, 0.0), LINE_H - 2.0, 3.0, tint(DIFF_BG, side, 0.36))
+            }
+            paint_code(mut v, text, a.target.path, 0.0 - a.diff_x, cell, f)
+        }
+    }
+}
+
+/// For a changed line that replaces another one, the bytes that differ.
+pub fn changed_span(d: Diff, i: u64) -> Option<(u64, u64)> {
+    let kind = d.lines[i].kind
+    if !(kind is .Add || kind is .Del) { return .None }
+    // The removed lines `del..add`, then the added lines `add..end`.
+    let add = i
+    if kind is .Del { while add < d.lines.len() && d.lines[add].kind is .Del { add += 1; if add - i > 200 { return .None } } }
+    else { while add > 0 && d.lines[add - 1].kind is .Add { add -= 1; if i - add > 200 { return .None } } }
+    let del = add
+    while del > 0 && d.lines[del - 1].kind is .Del && add - del <= 200 { del -= 1 }
+    let end = add
+    while end < d.lines.len() && d.lines[end].kind is .Add && end - add <= 200 { end += 1 }
+    if add - del != end - add || del == add { return .None }
+    let other = if kind is .Del { add + (i - del) } else { del + (i - add) }
+    let x = d.text[d.lines[i].from.to_u64()..d.lines[i].to.to_u64()]
+    let y = d.text[d.lines[other].from.to_u64()..d.lines[other].to.to_u64()]
+    let xb: [u8] = x
+    let yb: [u8] = y
+    let most = std.num.min(xb.len, yb.len)
+    let head: u64 = 0
+    while head < most && xb[head] == yb[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && xb[xb.len - 1 - tail] == yb[yb.len - 1 - tail] { tail += 1 }
+    head = std.text.floor_char_boundary(x, head)
+    let to = xb.len - tail
+    while to < xb.len && std.text.floor_char_boundary(x, to) != to { to += 1 }
+    // Lines with little in common are better left plain.
+    if to <= head || head + tail < 3 || (to - head) * 10 > xb.len * 8 { return .None }
+    .Some((head, to))
+}
+
+const WORDS: str = " fn func function def class struct enum impl trait interface type let const var static pub public private protected return if else elif for while loop match switch case break continue import from use include package namespace module new delete try catch finally throw raise except async await yield in is not and or null nil None true false True False self this super void int bool char float double long short unsigned signed string str auto extern export default mut ref move where as with do end then local "
+
+@derive(Copy, Eq)
+enum Token { Plain, Word, Text, Number, Note }
+
+fn token_color(t: Token) -> ui.Color {
+    match t { .Plain => rgb(0xD5DBE8), .Word => rgb(0xC792EA), .Text => rgb(0xA5D6A0), .Number => rgb(0xF7A76C), .Note => rgb(0x6C7690) }
+}
+
+fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128 }
+
+/// Whether `#` starts a comment in files like `path`.
+fn hash_notes(path: str) -> bool {
+    for e in [".py", ".sh", ".rb", ".yml", ".yaml", ".toml", ".pl", ".pm", ".cmake", ".mk", ".conf", ".ps1", "Makefile", "Dockerfile", ".gitignore"] { if path.ends_with(e) { return true } }
+    false
+}
+
+/// Paints one line of code, coloured by a light tokenizer that knows no particular language.
+fn paint_code(mut v: ui.View<Msg>, text: str, path: str, x: f32, cell: f32, f: ui.Font) {
+    let prose = path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(".adoc")
+    let b: [u8] = text
+    let hash = hash_notes(path)
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < b.len {
+        let from = i
+        let kind = Token.Plain
+        let c = b[i]
+        if prose { i = b.len }
+        else if c == '/' && i + 1 < b.len && (b[i + 1] == '/' || b[i + 1] == '*') || c == '#' && hash { i = b.len; kind = .Note }
+        else if c == '*' && text[0..i].trim() == "" && (i + 1 >= b.len || b[i + 1] == ' ' || b[i + 1] == '/') { i = b.len; kind = .Note }
+        else if c == '"' || c == '\'' || c == '`' {
+            i += 1
+            while i < b.len && b[i] != c { i += if b[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, b.len)
+            // A lone quote is an apostrophe, not a string.
+            if c == '\'' && b[i - 1] != '\'' { i = from + 1 } else { kind = .Text }
+        } else if is_word(c) {
+            while i < b.len && is_word(b[i]) { i += 1 }
+            if c >= '0' && c <= '9' { kind = .Number } else if i - from < 12 && WORDS.contains(" ${text[from..i]} ") { kind = .Word }
+        } else { while i < b.len && !is_word(b[i]) && b[i] != '"' && b[i] != '\'' && b[i] != '`' && b[i] != '/' && b[i] != '#' && b[i] != '*' || i == from { i += 1 } }
+        i = std.num.min(i, b.len)
+        while i < b.len && std.text.floor_char_boundary(text, i) != i { i += 1 }
+        let n = std.text.char_count(text[from..i])
+        let at = x + col.to_f32() * cell
+        if at > 3000.0 { return }
+        if text[from..i].trim() != "" && at + n.to_f32() * cell > 0.0 { ink(mut v, text[from..i], at, 0.0, n.to_f32() * cell + 20.0, LINE_H, f, token_color(kind)) }
+        col += n
+    }
+}

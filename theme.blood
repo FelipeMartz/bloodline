@@ -1,0 +1,156 @@
+/// Colours, fonts, sizes and icons.
+namespace bloodline
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+const BG: u32 = 0x0D1016
+const PANEL: u32 = 0x12161F
+const RAISED: u32 = 0x1A2030
+const HOVER: u32 = 0x1B2130
+const LINE: u32 = 0x212838
+const TEXT: u32 = 0xE8ECF5
+const MUTED: u32 = 0x98A2B7
+const FAINT: u32 = 0x667089
+const ACCENT: u32 = 0xFF4D6D
+const GREEN: u32 = 0x4ADE80
+const RED: u32 = 0xFF6B6B
+const AMBER: u32 = 0xFFB454
+const BLUE: u32 = 0x5CA8FF
+
+/// One colour per lane, chosen to stay apart when lanes run side by side.
+const LANES: [u32; 8] = [0xFF4D6D, 0x3EC7F3, 0xFFB454, 0x57D98A, 0xB18CFF, 0xFF8552, 0x5C94FF, 0xF178D0]
+
+/// `color` laid over `back` at `amount`. Alpha blends in linear light, which looks heavier than it reads.
+fn tint(back: u32, color: ui.Color, amount: f32) -> ui.Color { rgb(back).mix_srgb(color, amount) }
+
+fn lane_color(c: u8) -> ui.Color { rgb(LANES[(c % LANE_COLORS).to_u64()]) }
+
+const TOOLBAR_H: f32 = 54.0
+const STATUS_H: f32 = 26.0
+const HEAD_H: f32 = 28.0
+const SIDE_W: f32 = 232.0
+const PANEL_W: f32 = 376.0
+const ROW_H: f32 = 30.0
+const SIDE_ROW_H: f32 = 27.0
+const FILE_ROW_H: f32 = 28.0
+const LINE_H: f32 = 19.0
+const PICK_ROW_H: f32 = 34.0
+const LANE_W: f32 = 18.0
+const BAR_W: f32 = 11.0
+
+fn sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+/// Where `main` registers the Windows icon font. Icons are ordinary characters in it.
+const ICON_FACE: u8 = 16
+fn icon(pt: f32) -> ui.Font { ui.Font { size_pt: pt, face: ICON_FACE, explicit_face: true, align: .Center } }
+
+const I_SEARCH: str = "\u{E721}"
+const I_FETCH: str = "\u{E895}"
+const I_PULL: str = "\u{E896}"
+const I_PUSH: str = "\u{E898}"
+const I_FOLDER: str = "\u{E8B7}"
+const I_REPO: str = "\u{E8F1}"
+const I_TAG: str = "\u{E8EC}"
+const I_CLOUD: str = "\u{E753}"
+const I_CHECK: str = "\u{E73E}"
+const I_CLOSE: str = "\u{E711}"
+const I_DOWN: str = "\u{E70D}"
+const I_RIGHT: str = "\u{E76C}"
+const I_UP: str = "\u{E70E}"
+const I_PLUS: str = "\u{E710}"
+const I_MINUS: str = "\u{E738}"
+const I_COPY: str = "\u{E8C8}"
+const I_STASH: str = "\u{E7B8}"
+const I_LAPTOP: str = "\u{E7F8}"
+const I_BRANCH: str = "\u{F003}"
+const I_EDIT: str = "\u{E70F}"
+const I_MERGE: str = "\u{EA3C}"
+const I_UNDO: str = "\u{E7A7}"
+const I_RESTORE: str = "\u{E777}"
+const I_WARN: str = "\u{E7BA}"
+
+/// Draws `text` in the box `x, y, w, h` of the open group, centred vertically.
+fn ink(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {
+    if w > 0.0 { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, h), color, font, trim_cap: true }) }
+}
+
+fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
+    if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color, radius }) }
+}
+
+/// `text` cut to `w` points with an ellipsis, on a character boundary.
+fn fit(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> str {
+    // Nothing this long can fit, so don't measure all of a huge line.
+    let s = if text.len > 400 { text[0..std.text.floor_char_boundary(text, 400)].clone() } else { text.clone() }
+    if w <= 0.0 { return "" }
+    if text.len <= 400 && v.measure_text(s, font) <= w { return s }
+    let room = w - v.measure_text("…", font)
+    if room <= 0.0 { return "" }
+    let lo: u64 = 0
+    let hi = s.len
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let cut = std.text.floor_char_boundary(s, mid)
+        if v.measure_text(s[0..cut], font) <= room { lo = mid } else { hi = mid - 1 }
+    }
+    let out = s[0..std.text.floor_char_boundary(s, lo)].trim_end()
+    out.push("…")
+    out
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn civil(t: i64, zone: i64) -> (std.time.Date, i64) {
+    let local = std.num.clamp(t + zone, -62_000_000_000, 250_000_000_000)
+    let day = local.div_floor(86_400)
+    (std.time.civil_from_days(day), local - day * 86_400)
+}
+
+/// How long ago `t` was, short enough for a column.
+pub fn ago(t: i64, now: i64, zone: i64) -> str {
+    let d = now - t
+    if d >= 0 && d < 60 { return "just now" }
+    if d >= 0 && d < 3_600 { return "${d / 60} min ago" }
+    if d >= 0 && d < 86_400 { return if d < 7_200 { "1 hour ago" } else { "${d / 3_600} hours ago" } }
+    if d >= 0 && d < 604_800 { return if d < 172_800 { "yesterday" } else { "${d / 86_400} days ago" } }
+    let (date, _) = civil(t, zone)
+    let (today, _) = civil(now, zone)
+    let m = MONTHS[date.month.to_u64() - 1]
+    if date.year == today.year { "${m} ${date.day.to_u64()}" } else { "${m} ${date.day.to_u64()}, ${date.year}" }
+}
+
+/// `Mar 4, 2024 at 15:07`.
+pub fn full_date(t: i64, zone: i64) -> str {
+    let (date, secs) = civil(t, zone)
+    let h = secs / 3_600
+    let m = secs / 60 % 60
+    let hh = if h < 10 { "0${h}" } else { "${h}" }
+    let mm = if m < 10 { "0${m}" } else { "${m}" }
+    "${MONTHS[date.month.to_u64() - 1]} ${date.day.to_u64()}, ${date.year} at ${hh}:${mm}"
+}
+
+/// `86839` as `86,839`.
+pub fn commas(n: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    for i in 0..s.len {
+        if i > 0 && (s.len - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// Up to two letters standing for `name`.
+pub fn initials(name: str) -> str {
+    let out = ""
+    for w in name.split(" ") {
+        if w == "" || std.text.char_count(out) >= 2 { continue }
+        let c = std.text.decode_char(w, 0)
+        if c.c > 64 { out.push(w[0..c.len].upper()) }
+    }
+    if out == "" { "?" } else { out }
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 ${one}" } else { "${commas(n)} ${many}" } }

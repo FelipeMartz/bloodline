@@ -1,0 +1,229 @@
+/// The worker threads. Each one owns a queue; the window only sends requests and picks up answers,
+/// so it never waits for Git.
+namespace bloodline
+
+pub enum Ask {
+    /// The first page, then the whole history.
+    Load { ticket: u64, dir: str }
+    /// Loads again only when a branch, tag or remote moved.
+    Refresh { ticket: u64, dir: str }
+    Status { ticket: u64, dir: str }
+    Files { ticket: u64, dir: str, sha: str, parent: str }
+    Diff { ticket: u64, dir: str, target: Target }
+    Run { ticket: u64, dir: str, op: Op }
+    /// The folders inside `dir`, for the repository picker.
+    Browse { dir: str }
+}
+
+pub enum Answer {
+    /// A worker is done with `n` requests, whether or not each one had an answer.
+    Handled { n: u64 }
+    Failed { ticket: u64, text: str }
+    Loaded { ticket: u64, snap: Snapshot }
+    Status { ticket: u64, status: Status }
+    Files { ticket: u64, detail: Detail }
+    Diff { ticket: u64, diff: Diff }
+    /// `op` is the command's `busy` name.
+    Ran { ticket: u64, ok: bool, text: str, op: str }
+    Folders { dir: str, items: Vec<Folder>, error: str }
+}
+
+/// A folder in the repository picker.
+pub struct Folder {
+    pub name: str
+    pub path: str
+    pub repo: bool = false
+}
+
+struct Bench {
+    inbox: std.sync.Channel<Ask>
+    out: std.sync.Sink<Answer>
+}
+
+/// The window's end of the workers.
+pub linear struct Workers {
+    history: std.sync.Sink<Ask>
+    status: std.sync.Sink<Ask>
+    detail: std.sync.Sink<Ask>
+    ops: std.sync.Sink<Ask>
+    pub answers: std.sync.Channel<Answer>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+/// Starts one worker and answers the queue it reads.
+fn hire(mut threads: Vec<std.sys.Thread<()>>, name: str, answers: std.sync.Channel<Answer>) -> std.sync.Sink<Ask>
+    needs { std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    let inbox = std.sync.Channel.unbounded<Ask>()
+    let sink = inbox.sink()
+    let bench = Bench { inbox: move inbox, out: answers.sink() }
+    match std.sys.Thread.spawn(move bench, std.sys.Thread.Options { name: .Some(name.clone()) }, { move b => work(move b) }) {
+        .Ok(t) => threads.push(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Bench { inbox, out } = move arg
+            std.sync.Channel.release(move inbox)
+            std.sync.Sink.release(move out)
+        }
+    }
+    move sink
+}
+
+pub fn Workers.start() -> Workers needs { std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let threads: Vec<std.sys.Thread<()>> = []
+    let history = hire(mut threads, "history", answers)
+    let status = hire(mut threads, "status", answers)
+    let detail = hire(mut threads, "detail", answers)
+    let ops = hire(mut threads, "ops", answers)
+    Workers { history: move history, status: move status, detail: move detail, ops: move ops, answers: move answers, threads: move threads }
+}
+
+pub fn Workers.send(w: Workers, move ask: Ask) {
+    let to = match ask {
+        .Load { .. } => 0u8
+        .Refresh { .. } => 0
+        .Status { .. } => 1
+        .Browse { .. } => 1
+        .Files { .. } => 2
+        .Diff { .. } => 2
+        .Run { .. } => 3
+    }
+    let sent = match to {
+        0 => w.history.send(move ask)
+        1 => w.status.send(move ask)
+        2 => w.detail.send(move ask)
+        _ => w.ops.send(move ask)
+    }
+    let _ = move sent
+}
+
+/// Whether a later request of the same kind makes `a` pointless. Commands are never skipped.
+fn replaces(a: Ask, later: Ask) -> bool {
+    match a {
+        .Load { .. } => later is .Load { .. }
+        .Refresh { .. } => later is .Load { .. } || later is .Refresh { .. }
+        .Status { .. } => later is .Status { .. }
+        .Browse { .. } => later is .Browse { .. }
+        .Files { .. } => later is .Files { .. }
+        .Diff { .. } => later is .Diff { .. } || later is .Files { .. }
+        .Run { .. } => false
+    }
+}
+
+fn work(move bench: Bench) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Bench { inbox, out } = move bench
+    let seen = ""
+    let open = true
+    while open {
+        let queue: Vec<Ask> = []
+        try { queue.push(inbox.recv()?) } catch { std.sync.ChannelClosed => { open = false } }
+        inbox.drain(mut queue)
+        for i in 0..queue.len() {
+            let stale = false
+            for j in i + 1..queue.len() { if replaces(queue[i], queue[j]) { stale = true } }
+            if stale { continue }
+            answer(queue[i], out, mut seen)
+        }
+        reply(out, .Handled { n: queue.len() })
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Sink.release(move out)
+}
+
+fn reply(out: std.sync.Sink<Answer>, move a: Answer) { let _ = out.send(move a) }
+
+fn answer(ask: Ask, out: std.sync.Sink<Answer>, mut seen: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match ask {
+        .Load { ticket, dir } => load(out, ticket, dir, mut seen, true)
+        .Refresh { ticket, dir } => {
+            let r = run(refs_cmd(dir))
+            if r.ok && r.out != seen { load(out, ticket, dir, mut seen, false) }
+        }
+        .Status { ticket, dir } => match status_of(dir) {
+            .Ok(status) => reply(out, .Status { ticket, status })
+            .Err(_) => {}
+        }
+        .Files { ticket, dir, sha, parent } => reply(out, .Files { ticket, detail: detail_of(dir, sha, parent) })
+        .Diff { ticket, dir, target } => reply(out, .Diff { ticket, diff: diff_of(dir, target) })
+        .Run { ticket, dir, op } => {
+            let (ok, text) = perform(dir, op)
+            reply(out, .Ran { ticket, ok, text, op: op.busy.clone() })
+        }
+        .Browse { dir } => reply(out, folders_of(dir))
+    }
+}
+
+/// Sends the first page as soon as it is ready when `paged`, then the whole history.
+fn load(out: std.sync.Sink<Answer>, ticket: u64, dir: str, mut seen: str, paged: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let t0 = std.sys.Clock.now()
+    if !(try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }) {
+        reply(out, .Failed { ticket, text: "There is no folder at ${dir}" })
+        return
+    }
+    let first = run_all([git(dir, ["rev-parse", "--show-toplevel"]), refs_cmd(dir), log_cmd(dir, !paged, true)])
+    if !first[0].ok || !first[1].ok {
+        let why = if first[0].err != "" { first[0].err.clone() } else { first[1].err.clone() }
+        if why.contains("not a git repository") { why = "${repo_name(dir)} isn't a Git repository." }
+        if why.contains("must be run in a work tree") { why = "${repo_name(dir)} is a bare repository. Open a clone of it instead." }
+        reply(out, .Failed { ticket, text: move why })
+        return
+    }
+    let root = first[0].out.trim()
+    seen = first[1].out.clone()
+    // Before the first commit HEAD names nothing, and Git refuses the whole command.
+    let head = first[2].ok
+    let log = if head { first.pop() ?? Ran {} } else { run(log_cmd(root, !paged, false)) }
+    let n = send_snapshot(out, ticket, root, seen, move log, t0, paged)
+    if paged && n >= FIRST_PAGE { let _ = send_snapshot(out, ticket, root, seen, run(log_cmd(root, true, head)), t0, false) }
+}
+
+/// Sends a history and answers how many commits it holds.
+fn send_snapshot(out: std.sync.Sink<Answer>, ticket: u64, root: str, refs: str, move log: Ran, t0: u64, paged: bool) -> u64
+    needs { std.sys.Clock }
+{
+    let snap = Snapshot { root: root.clone(), refs: parse_refs(refs), history: parse_history(move log.out) }
+    let n = snap.history.rows.len()
+    snap.first = paged && n >= FIRST_PAGE
+    snap.history.partial = n > MAX_COMMITS
+    snap.place()
+    snap.ms = (std.sys.Clock.now() - t0) / 1_000_000
+    reply(out, .Loaded { ticket, snap: move snap })
+    n
+}
+
+fn folders_of(dir: str) -> Answer needs { std.sys.Fs } {
+    let items: Vec<Folder> = []
+    try {
+        for e in std.sys.Fs.list(dir)? {
+            if e.hidden || e.name.starts_with(".") || e.name.starts_with("$") { continue }
+            if !(e.kind is .Dir) { continue }
+            let path = std.path.join(dir, e.name)
+            let repo = is_repo(path)
+            items.push(Folder { name: e.name.clone(), path: move path, repo })
+        }
+    } catch { std.sys.IoError { .. } => return .Folders { dir: dir.clone(), items: [], error: "This folder can't be opened." } }
+    items.sort_by(|a, b| {
+        if a.repo != b.repo { return if a.repo { std.Ordering.Less } else { std.Ordering.Greater } }
+        a.name.lower().cmp(b.name.lower())
+    })
+    .Folders { dir: dir.clone(), items: move items, error: "" }
+}
+
+pub fn is_repo(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(std.path.join(dir, ".git"))? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Closes every queue and waits for the workers, so a push that has started also finishes. The
+/// window is already gone by then.
+pub fn Workers.stop(move w: Workers) {
+    let Workers { history, status, detail, ops, answers, threads } = move w
+    std.sync.Sink.release(move history)
+    std.sync.Sink.release(move status)
+    std.sync.Sink.release(move detail)
+    std.sync.Sink.release(move ops)
+    std.sync.Channel.release(move answers)
+    for t in move threads { std.sys.Thread.join(move t) }
+}

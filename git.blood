@@ -1,0 +1,346 @@
+/// Runs Git. Nothing here touches the window: worker threads call these functions and send back
+/// finished data.
+namespace bloodline
+
+/// Commits loaded before the rest, so the window has something to show at once.
+pub const FIRST_PAGE: u64 = 400
+/// The most commits kept in memory.
+pub const MAX_COMMITS: u64 = 300_000
+const OUTPUT_LIMIT: u64 = 536_870_912
+const NETWORK_TIMEOUT_NS: u64 = 180_000_000_000
+
+/// A `git` command that never takes optional locks, opens a pager or runs an external diff.
+fn git(dir: str, args: [str]) -> std.sys.Command {
+    let c = std.sys.command("git")
+    c.cwd = dir.clone()
+    for a in ["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotepath=false", "-c", "color.ui=false"] {
+        c.args.push(a.clone())
+    }
+    for a in args { c.args.push(a.clone()) }
+    c
+}
+
+fn add_args(mut c: std.sys.Command, args: [str]) { for a in args { c.args.push(a.clone()) } }
+
+/// What a finished command printed.
+pub struct Ran {
+    pub ok: bool = false
+    pub code: u8 = 0
+    pub out: str = ""
+    pub err: str = ""
+    pub ms: u64 = 0
+}
+
+fn ran_of(move o: std.sys.BytesOutput) -> Ran {
+    let code: u8 = match o.status { .Code { code } => code, _ => 255 }
+    if o.spawn is .Some(_) { return Ran { code: 255, err: "Git is not installed, or is not on your PATH." } }
+    let err = std.text.from_utf8_lossy(o.stderr.view_of()).trim()
+    if o.timed_out { err = "Git took too long to answer and was stopped." }
+    Ran { ok: code == 0 && !o.timed_out, code, out: utf8(move o.stdout), err: move err, ms: o.elapsed_ms }
+}
+
+/// The text of `bytes`, copied only when some of it isn't UTF-8.
+fn utf8(move bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn run(c: std.sys.Command) -> Ran needs { std.sys.Process } {
+    try { ran_of(std.sys.run_bytes(c, OUTPUT_LIMIT)?) } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => Ran { code: 255, err: "Git is not installed, or is not on your PATH." }
+            _ => Ran { code: 255, err: "Could not start Git." }
+        }
+    }
+}
+
+/// Runs `cmds` at the same time.
+fn run_all(cmds: Vec<std.sys.Command>) -> Vec<Ran> needs { std.sys.Process } {
+    let out: Vec<Ran> = []
+    try {
+        let done = std.sys.run_capture_batch(cmds, cmds.len())?
+        for o in move done { out.push(ran_of(move o)) }
+    } catch { std.sys.IoError { .. } => {} }
+    while out.len() < cmds.len() { out.push(Ran { code: 255, err: "Could not start Git." }) }
+    out
+}
+
+fn log_cmd(dir: str, all: bool, head: bool) -> std.sys.Command {
+    let c = git(dir, ["log", "-z", "--encoding=UTF-8", "--no-show-signature", LOG_FORMAT])
+    if all {
+        add_args(mut c, ["--date-order", "-n", "${MAX_COMMITS + 1}"])
+    } else {
+        add_args(mut c, ["-n", "${FIRST_PAGE}"])
+    }
+    add_args(mut c, ["--branches", "--tags", "--remotes"])
+    if head { c.args.push("HEAD") }
+    c.args.push("--")
+    c
+}
+
+fn refs_cmd(dir: str) -> std.sys.Command {
+    git(dir, ["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads", "refs/remotes", "refs/tags", "refs/stash"])
+}
+
+/// A repository as it was at one moment.
+pub struct Snapshot {
+    pub root: str = ""
+    pub history: History = History {}
+    pub refs: Vec<Ref> = []
+    /// `(row, index into refs)` in row order, for the names beside each commit.
+    pub marks: Vec<(u32, u32)> = []
+    /// Milliseconds from the request to this answer.
+    pub ms: u64 = 0
+    /// Only the first page: the rest is on its way.
+    pub first: bool = false
+}
+
+/// Places each ref on its commit's row.
+pub fn Snapshot.place(mut s: Snapshot) {
+    let marks: Vec<(u32, u32)> = []
+    for i in 0..s.refs.len() {
+        let row = s.history.find(s.refs[i].sha)
+        s.refs[i].row = row
+        if row != NO_ROW { marks.push((row, i.to_u32())) }
+    }
+    marks.sort_by(|a, b| {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        rank(s.refs[a.1.to_u64()]).cmp(rank(s.refs[b.1.to_u64()]))
+    })
+    s.marks = move marks
+}
+
+/// The checked-out branch first, then other branches, remotes, tags and stashes.
+fn rank(r: Ref) -> u8 {
+    if r.head { return 0 }
+    match r.kind { .Local => 1, .Remote => 2, .Tag => 3, .Stash => 4 }
+}
+
+/// The marks of row `row`, as a range of `marks`.
+pub fn Snapshot.marks_at(s: Snapshot, row: u32) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = s.marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.marks[mid].0 < row { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < s.marks.len() && s.marks[end].0 == row { end += 1 }
+    (lo, end)
+}
+
+pub fn status_of(dir: str) -> std.Result<Status, str> needs { std.sys.Process } {
+    let r = run(git(dir, ["status", "--porcelain=v2", "-z", "--branch", "--show-stash", "--untracked-files=all"]))
+    if !r.ok { return .Err(r.err) }
+    .Ok(parse_status(r.out))
+}
+
+/// Which two versions of a file to compare.
+@derive(Eq)
+pub enum Side {
+    Commit { sha: str, parent: str }
+    Staged
+    Unstaged
+    Untracked
+}
+
+pub struct Target {
+    pub path: str = ""
+    pub old_path: str = ""
+    pub side: Side = .Unstaged
+}
+
+/// `git diff-tree` from `parent` to `sha`, or everything in `sha` when it is a first commit.
+fn tree_cmd(dir: str, sha: str, parent: str, how: [str]) -> std.sys.Command {
+    let c = git(dir, ["diff-tree", "-r", "-M", "--no-commit-id", "--no-ext-diff", "--no-textconv"])
+    add_args(mut c, how)
+    if parent == "" { c.args.push("--root") } else { c.args.push(parent.clone()) }
+    c.args.push(sha.clone())
+    c.args.push("--")
+    c
+}
+
+pub fn detail_of(dir: str, sha: str, parent: str) -> Detail needs { std.sys.Process } {
+    let r = run_all([
+        git(dir, ["show", "-s", "--encoding=UTF-8", "--no-show-signature", "--format=%cn%x1f%ct%x1f%B", sha.clone(), "--"])
+        tree_cmd(dir, sha, parent, ["--raw", "--numstat", "-z"])
+    ])
+    let d = Detail { sha: sha.clone(), files: parse_files(r[1].out) }
+    let cols = r[0].out.split("\x1f")
+    if cols.len() >= 3 {
+        d.committer = cols[0].clone()
+        d.commit_time = digits(cols[1], 0, cols[1].len)
+        d.body = cols[2].trim()
+    }
+    d
+}
+
+pub fn diff_of(dir: str, t: Target) -> Diff needs { std.sys.Process } {
+    let c = match t.side {
+        .Commit { sha, parent } => tree_cmd(dir, sha, parent, ["-p"])
+        .Staged => git(dir, ["diff", "--no-ext-diff", "--no-textconv", "-M", "--cached", "--"])
+        .Unstaged => git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--"])
+        .Untracked => git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null"])
+    }
+    if t.old_path != "" { c.args.push(t.old_path.clone()) }
+    c.args.push(t.path.clone())
+    let r = run(c)
+    if r.out == "" && r.err != "" {
+        return Diff { path: t.path.clone(), text: r.err.clone(), lines: [DiffLine { kind: .Note, old_no: 0, new_no: 0, from: 0, to: r.err.len.to_u32() }] }
+    }
+    parse_diff(t.path, move r.out)
+}
+
+/// A command that changes the repository.
+pub struct Op {
+    /// Shown while it runs, such as "Fetching".
+    pub busy: str
+    /// Shown once it worked, such as "Fetched".
+    pub done: str
+    pub args: Vec<str>
+    pub network: bool = false
+    /// Moves the current branch, so the window should show where it ended up.
+    pub moves: bool = false
+    /// `args` ends with file names, which are never patterns.
+    pub paths: bool = false
+    /// The commit whose changes this brings in, for commands that could end in conflicts. They are
+    /// tried in memory first and only run when they would work.
+    pub theirs: str = ""
+    /// Where those changes start from, or "" to let Git find where the two histories split.
+    pub base: str = ""
+}
+
+pub fn Op.fetch() -> Op { Op { busy: "Fetching", done: "Fetched every remote", args: ["fetch", "--all"], network: true } }
+
+/// Only ever moves the branch forward: a pull that would need a merge stops and says so.
+pub fn Op.pull() -> Op { Op { busy: "Pulling", done: "Pulled", args: ["pull", "--ff-only"], moves: true, network: true } }
+
+/// `remote` is empty when the branch already has an upstream. Never forces.
+pub fn Op.push(remote: str) -> Op {
+    let args: Vec<str> = ["push"]
+    if remote != "" { for a in ["--set-upstream", remote.clone(), "HEAD"] { args.push(a.clone()) } }
+    Op { busy: "Pushing", done: "Pushed", args: move args, network: true }
+}
+
+pub fn Op.switch_to(branch: str) -> Op {
+    Op { busy: "Switching to ${branch}", done: "On ${branch}", args: ["switch", "--no-guess", branch.clone()], moves: true }
+}
+
+/// Creates a local branch that follows `remote`, such as `origin/topic`.
+pub fn Op.track(remote: str, local: str) -> Op {
+    Op { busy: "Checking out ${local}", done: "On ${local}", args: ["switch", "--track", "-c", local.clone(), remote.clone()], moves: true }
+}
+
+pub fn Op.detach(sha: str) -> Op {
+    let short = sha[0..std.num.min(8u64, sha.len)].clone()
+    Op { busy: "Checking out ${short}", done: "Detached at ${short}", args: ["switch", "--detach", sha.clone()], moves: true }
+}
+
+pub fn Op.branch(name: str, sha: str) -> Op {
+    Op { busy: "Creating ${name}", done: "Created ${name}", args: ["switch", "-c", name.clone(), sha.clone()], moves: true }
+}
+
+pub fn Op.stage(files: Vec<FileChange>) -> Op {
+    let args: Vec<str> = ["add", "--all", "--"]
+    for f in files { args.push(f.path.clone()) }
+    Op { busy: "Staging", done: "", args: move args, paths: true }
+}
+
+/// Takes files out of the next commit. The files themselves don't change.
+pub fn Op.unstage(files: Vec<FileChange>) -> Op {
+    let args: Vec<str> = ["reset", "--quiet", "--"]
+    for f in files {
+        args.push(f.path.clone())
+        if f.old_path != "" { args.push(f.old_path.clone()) }
+    }
+    Op { busy: "Unstaging", done: "", args: move args, paths: true }
+}
+
+pub fn Op.commit(message: str) -> Op {
+    Op { busy: "Committing", done: "Committed", args: ["commit", "--message", message.clone()], moves: true }
+}
+
+/// Joins `r` into the current branch.
+pub fn Op.merge(r: Ref) -> Op {
+    // The full name can't be mistaken for a tag, but Git would also put it in the message.
+    let what = match r.kind { .Local => "branch", .Remote => "remote-tracking branch", _ => "tag" }
+    let message = "Merge ${what} '${r.name}'"
+    Op { busy: "Merging ${r.name}", done: "Merged ${r.name}", args: ["merge", "-m", message, r.full.clone()], moves: true, theirs: r.sha.clone() }
+}
+
+/// Repeats one commit on top of the current branch.
+pub fn Op.pick(sha: str, parent: str) -> Op {
+    Op { busy: "Picking ${sha[0..7]}", done: "Picked ${sha[0..7]}", args: ["cherry-pick", sha.clone()], moves: true, theirs: sha.clone(), base: parent.clone() }
+}
+
+/// Adds a commit that undoes `sha`. History stays as it was.
+pub fn Op.revert(sha: str, parent: str) -> Op {
+    Op { busy: "Reverting ${sha[0..7]}", done: "Reverted ${sha[0..7]}", args: ["revert", "--no-edit", sha.clone()], moves: true, theirs: parent.clone(), base: sha.clone() }
+}
+
+/// Puts every uncommitted change away, new files included.
+pub fn Op.stash() -> Op {
+    Op { busy: "Stashing", done: "Stashed your changes", args: ["stash", "push", "--include-untracked"] }
+}
+
+/// Brings the newest stash back. Git keeps the stash if it can't.
+pub fn Op.pop() -> Op {
+    Op { busy: "Restoring the stash", done: "Restored your changes", args: ["stash", "pop"], theirs: "stash@{0}", base: "stash@{0}^1" }
+}
+
+/// What Git prints when a merge or pull had nothing to bring in.
+const NOTHING_NEW: str = "Already up to date"
+
+/// Runs `op` and answers whether it worked and what to tell the reader.
+pub fn perform(dir: str, op: Op) -> (bool, str) needs { std.sys.Process } {
+    if op.theirs != "" {
+        let why = rehearse(dir, op)
+        if why != "" { return (false, why) }
+    }
+    let c = std.sys.command("git")
+    c.cwd = dir.clone()
+    // Hooks inherit this option, and `git stash` breaks under it, so it is only for lists of files.
+    if op.paths { c.args.push("--literal-pathspecs") }
+    add_args(mut c, ["-c", "core.quotepath=false", "-c", "color.ui=false"])
+    add_args(mut c, op.args)
+    if op.network { c.timeout_ns = NETWORK_TIMEOUT_NS }
+    let r = run(c)
+    if r.ok { return (true, if r.out.starts_with(NOTHING_NEW) { NOTHING_NEW.clone() } else { op.done.clone() }) }
+    (false, if r.err != "" { r.err.clone() } else { r.out.trim() })
+}
+
+/// Tries the changes of `op` without touching a file, a branch or the index. Answers why it can't
+/// run, or "".
+fn rehearse(dir: str, op: Op) -> str needs { std.sys.Process } {
+    let tree = git(dir, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"])
+    if op.base != "" { tree.args.push("--merge-base=${op.base}") }
+    add_args(mut tree, ["HEAD", op.theirs.clone()])
+    let r = run_all([git(dir, ["status", "--porcelain", "--untracked-files=no"]), move tree, git(dir, ["rev-parse", "HEAD^{tree}"])])
+    if r[0].out.trim() != "" { return "Commit or stash your changes first." }
+    if r[1].code == 129 { return "This needs Git 2.40 or newer." }
+    let cols = r[1].out.split("\0")
+    if r[1].ok {
+        if op.base != "" && cols[0] == r[2].out.trim() { return "Those changes are already here." }
+        return ""
+    }
+    if r[1].code != 1 { return if r[1].err != "" { r[1].err.clone() } else { "Git couldn't compare the two sides." } }
+    let files: Vec<str> = []
+    for i in 1..cols.len() { if cols[i] != "" && !files.contains(cols[i]) { files.push(cols[i].clone()) } }
+    let names = std.text.join(files[0..std.num.min(files.len(), 3)].to_vec(), ", ")
+    let more = if files.len() > 3 { " and ${files.len() - 3} more" } else { "" }
+    "Stopped before changing anything: ${plural(files.len(), "file", "files")} would conflict (${names}${more})."
+}
+
+/// Why `name` can't be a branch, or "" when Git would accept it.
+pub fn branch_problem(name: str) -> str {
+    if name == "" { return "Type a name." }
+    let b: [u8] = name
+    if b[0] == '-' { return "A branch can't start with a dash." }
+    if b[0] == '/' || b[b.len() - 1] == '/' || name.contains("//") { return "Check the slashes." }
+    if b[b.len() - 1] == '.' || name.ends_with(".lock") { return "A branch can't end like that." }
+    if name.contains("..") || name.contains("@{") || name.contains("/.") || b[0] == '.' { return "Git doesn't allow that name." }
+    for c in b {
+        if c <= 32 || c == 127 { return "A branch can't contain spaces." }
+        if c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return "Git doesn't allow that character." }
+    }
+    ""
+}

@@ -1,0 +1,334 @@
+/// The window: toolbar, sidebar, status bar and the pieces every part shares.
+namespace bloodline
+
+fn px(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+fn pane_style(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(color), clip_children: true }) }
+
+/// A clickable box `w` by `h`; `paint` draws what is inside.
+fn tap(
+    mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, bg: ui.Color, hover: ui.Color, radius: f32,
+    move msg: Msg, paint: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), radius, corners: .Squircle, clip_children: true })
+    v.stack(key, ui.Box { style: st, w: px(w), h: px(h) }) { mut v => paint(mut v) }
+    v.on_click(move msg)
+    v.describe_label(label)
+}
+
+/// A square button holding one icon.
+fn icon_tap(mut v: ui.View<Msg>, key: str, label: str, glyph: str, side: f32, move msg: Msg) {
+    tap(mut v, key, label, side, side, ui.Color.clear(), rgb(HOVER), 7.0, move msg) { mut v =>
+        ink(mut v, glyph, 0.0, 0.0, side, side, icon(12.0), rgb(MUTED))
+    }
+}
+
+/// A scrolling list that only builds the rows in view.
+fn rows(
+    mut v: ui.View<Msg>, key: str, a: App, pane: Pane, ticks: Vec<u32>, row: |mut ui.View<Msg>, u64| -> (),
+) {
+    let sc = a.scroll(pane)
+    let n = a.count(pane)
+    let rh = row_h(pane)
+    let view = a.view_h(pane)
+    let max = a.max_scroll(pane)
+    let at = std.num.clamp(v.spring("${key}-${sc.jump}", std.num.min(sc.at, max), motion.LEAD), 0.0, max)
+    let first = std.f32.floor(at / rh).to_u64()
+    let end = std.num.min(n, std.f32.ceil((at + view) / rh).to_u64())
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { style: clip, w: .Fill, h: px(view) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * rh - at, sticky: .None, count: n }) { mut v =>
+            for i in first..end { row(mut v, i) }
+        }
+        if max > 0.0 {
+            let thumb = std.num.max(view * view / (view + max), 28.0)
+            let track = v.style(ui.Style { hover_bg: .Some(rgb(PANEL)) })
+            v.stack("bar", ui.Box { style: track, w: px(BAR_W), h: .Fill }) { mut v =>
+                // Where the search matched, over the whole list.
+                let last = -10.0
+                for t in ticks {
+                    let y = std.f32.floor(t.to_f32() / n.to_f32() * view)
+                    if y - last < 3.0 { continue }
+                    last = y
+                    fill(mut v, 0.0, y, 4.0, 2.0, 1.0, tint(BG, rgb(AMBER), 0.75))
+                }
+                fill(mut v, 5.0, at / max * (view - thumb), 5.0, thumb, 2.5, tint(BG, rgb(MUTED), 0.6))
+            }
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                if e.kind is .Cancel || e.kind is .End { return .None }
+                let ratio = std.num.clamp((e.y - e.rect.y - thumb * 0.5) / std.num.max(view - thumb, 1.0), 0.0, 1.0)
+                .Some(.Grab { pane, ratio })
+            })
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => if e.mods.shift && dx == 0.0 { .Send(.Wheel { pane, dx: dy, dy: 0.0 }) } else { .Send(.Wheel { pane, dx, dy }) }
+            _ => .Pass
+        }
+    }
+}
+
+const NO_TICKS: Vec<u32> = []
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)), color: .Some(rgb(TEXT)), font: sans(13.0) })
+    v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            toolbar(mut v, a)
+            v.row("body", ui.Box { w: .Fill, h: px(a.body_h()) }) { mut v =>
+                if a.snap.root == "" {
+                    welcome(mut v, a)
+                } else {
+                    if a.side_w() > 0.0 { sidebar(mut v, a) }
+                    centre(mut v, a)
+                    if a.panel_w() > 0.0 { panel(mut v, a) }
+                }
+            }
+            status_bar(mut v, a)
+        }
+        toast(mut v, a)
+        overlays(mut v, a)
+    }
+    keys(mut v, a)
+}
+
+fn keys(mut v: ui.View<Msg>, a: App) {
+    let ctrl = ui.Mods { cmd: true }
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Close)
+    if a.snap.root != "" {
+        v.key(.Char { ch: 'p' }, ctrl, .Palette)
+        v.key(.Char { ch: 'k' }, ctrl, .Palette)
+    }
+    v.key(.Char { ch: 'o' }, ctrl, .Picker)
+    if !(a.overlay is .None) || a.snap.root == "" { return }
+    let page = std.f32.floor(a.view_h(.Commits) / ROW_H).to_i64() - 2
+    v.key(.Up, none, .Step { by: -1 })
+    v.key(.Down, none, .Step { by: 1 })
+    v.key(.PageUp, none, .Step { by: -page })
+    v.key(.PageDown, none, .Step { by: page })
+    v.key(.Home, none, .Edge { last: false })
+    v.key(.End, none, .Edge { last: true })
+    v.key(.Right, none, .NextFile { by: 1 })
+    v.key(.Left, none, .NextFile { by: -1 })
+    v.key(.Char { ch: 'h' }, ctrl, .Head)
+    v.key(.Char { ch: 'f' }, ctrl, .FocusSearch)
+    v.key(.Char { ch: 'r' }, ctrl, .Tick)
+    v.key(.F { n: 5 }, none, .Tick)
+    v.key(.Char { ch: 'b' }, ctrl, .AskBranch { row: if a.row == WORK { a.head_row() } else { a.row } })
+    v.key(.Enter, ctrl, .Commit)
+}
+
+fn toolbar(mut v: ui.View<Msg>, a: App) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("bar", ui.Box { style: st, w: .Fill, h: px(TOOLBAR_H), gap: 6.0, align: .Center }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, a.w, 1.0), fill: rgb(LINE), pin_y: .End })
+        brand(mut v)
+        let open = a.snap.root != ""
+        let name = if open { repo_name(a.dir) } else { "Bloodline" }
+        let w = std.num.min(v.measure_text(name, bold(14.0)), if a.w < 900.0 { 90.0 } else { 200.0 })
+        let shown = fit(mut v, name, w + 1.0, bold(14.0))
+        tap(mut v, "repo", "Open another repository", w + 36.0, 36.0, ui.Color.clear(), rgb(HOVER), 8.0, .Picker) { mut v =>
+            ink(mut v, shown, 10.0, 0.0, w + 2.0, 36.0, bold(14.0), rgb(TEXT))
+            ink(mut v, I_DOWN, w + 12.0, 1.0, 16.0, 36.0, icon(8.0), rgb(FAINT))
+        }
+        if open {
+            let branch = a.branch_name()
+            let bw = std.num.min(v.measure_text(branch, medium(13.0)), if a.w < 900.0 { 90.0 } else { 200.0 })
+            let label = fit(mut v, branch, bw + 1.0, medium(13.0))
+            tap(mut v, "branch", "Switch branch", bw + 58.0, 32.0, rgb(RAISED), rgb(LINE), 8.0, .Palette) { mut v =>
+                branch_glyph(mut v, 13.0, 9.0, rgb(ACCENT))
+                ink(mut v, label, 32.0, 0.0, bw + 2.0, 32.0, medium(13.0), rgb(TEXT))
+                ink(mut v, I_DOWN, bw + 36.0, 1.0, 14.0, 32.0, icon(8.0), rgb(FAINT))
+            }
+            v.space()
+            let (ahead, behind) = match a.head() { .Some(i) => (a.snap.refs[i].ahead, a.snap.refs[i].behind), .None => (0u64, 0u64) }
+            // Labels go first when the window is narrow, then the tools the palette also has.
+            let room = a.w - (if a.searching() { 190.0 } else { 0.0 })
+            let names = room >= 1180.0
+            if room >= 600.0 {
+                tool(mut v, "fetch", "Fetch", I_FETCH, 0, names, .Fetch)
+                tool(mut v, "pull", "Pull", I_PULL, behind, names, .Pull)
+                tool(mut v, "push", "Push", I_PUSH, ahead, names, .Push)
+            }
+            if room >= 800.0 {
+                tool(mut v, "new", "Branch", I_PLUS, 0, names, .AskBranch { row: if a.row == WORK { a.head_row() } else { a.row } })
+                tool(mut v, "stash", "Stash", I_STASH, 0, names, .Stash)
+                if a.status.stashes > 0 { tool(mut v, "pop", "Restore", I_RESTORE, a.status.stashes, names, .Pop) }
+            }
+            v.space()
+            search_box(mut v, a)
+        } else { v.space() }
+    }
+}
+
+/// The app's mark: two lines of history joining.
+fn brand(mut v: ui.View<Msg>) {
+    v.stack("brand", ui.Box { w: px(26.0), h: px(30.0) }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: 26.0, h: 30.0 }) { mut c =>
+            let red = ui.canvas.StrokeStyle { width: 2.6, ink: rgb(ACCENT) }
+            c.line(ui.canvas.Pt.new(8.0, 5.0), ui.canvas.Pt.new(8.0, 25.0), red)
+            c.quad_bezier(ui.canvas.Pt.new(19.0, 8.0), ui.canvas.Pt.new(19.0, 17.0), ui.canvas.Pt.new(8.0, 18.0), ui.canvas.StrokeStyle { width: 2.6, ink: rgb(LANES[1]) })
+            c.ring(ui.canvas.Pt.new(8.0, 24.0), 2.2, 0.0, 6.2832, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: rgb(ACCENT) })
+            c.ring(ui.canvas.Pt.new(8.0, 6.0), 2.2, 0.0, 6.2832, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: rgb(ACCENT) })
+            c.ring(ui.canvas.Pt.new(19.0, 7.0), 2.2, 0.0, 6.2832, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: rgb(LANES[1]) })
+        }
+    }
+}
+
+/// A small fork, drawn from boxes so it stays sharp: 11 by 14 points.
+fn branch_glyph(mut v: ui.View<Msg>, x: f32, y: f32, c: ui.Color) {
+    fill(mut v, x + 1.5, y + 3.0, 1.5, 8.0, 0.0, c)
+    fill(mut v, x + 8.5, y + 3.0, 1.5, 3.5, 0.0, c)
+    fill(mut v, x + 2.0, y + 6.0, 8.0, 1.5, 0.7, c)
+    fill(mut v, x, y, 4.5, 4.5, 2.25, c)
+    fill(mut v, x + 7.0, y, 4.5, 4.5, 2.25, c)
+    fill(mut v, x, y + 9.5, 4.5, 4.5, 2.25, c)
+}
+
+fn tool(mut v: ui.View<Msg>, key: str, label: str, glyph: str, count: u64, named: bool, move msg: Msg) {
+    let badge = if count > 0 { "${std.num.min(count, 999)}" } else { "" }
+    let bw = if badge == "" { 0.0 } else { v.measure_text(badge, bold(10.5)) + 11.0 }
+    let w = (if named { v.measure_text(label, medium(12.5)) + 46.0 } else { 36.0 }) + (if badge == "" { 0.0 } else { bw + 5.0 })
+    tap(mut v, key, label, w, 34.0, ui.Color.clear(), rgb(HOVER), 8.0, move msg) { mut v =>
+        if badge != "" {
+            fill(mut v, w - bw - 8.0, 9.0, bw, 16.0, 8.0, rgb(ACCENT))
+            ink(mut v, badge, w - bw - 8.0, 9.0, bw, 16.0, ui.Font { align: .Center, ..bold(10.5) }, rgb(0xFFFFFF))
+        }
+        ink(mut v, glyph, 10.0, 0.0, 18.0, 34.0, icon(13.0), rgb(MUTED))
+        if named { ink(mut v, label, 34.0, 0.0, w, 34.0, medium(12.5), rgb(TEXT)) }
+    }
+}
+
+fn field_style(mut v: ui.View<Msg>, bg: u32, empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(LINE)), hover_border: .Some(rgb(FAINT)), pressed_border: .Some(rgb(ACCENT))
+        radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(11.0, 6.0), font: sans(13.0), color: .Some(rgb(if empty { FAINT } else { TEXT })), caret_ink: .Some(rgb(ACCENT))
+    })
+}
+
+fn search_box(mut v: ui.View<Msg>, a: App) {
+    let on = a.searching()
+    if on {
+        let n = a.hits.len()
+        let note = if n == 0 { "No matches" } else { "${commas(a.hit + 1)} of ${commas(n)}" }
+        let st = v.style(ui.Style { font: sans(12.0), color: .Some(rgb(if n == 0 { RED } else { MUTED })) })
+        v.text("hits", note, st)
+        icon_tap(mut v, "prev", "Previous match", I_UP, 28.0, .Hit { by: -1 })
+        icon_tap(mut v, "next", "Next match", I_DOWN, 28.0, .Hit { by: 1 })
+        icon_tap(mut v, "clear", "Clear search", I_CLOSE, 28.0, .ClearSearch)
+    }
+    let st = field_style(mut v, BG, a.search.value == "")
+    let w = if a.w < 900.0 { 130.0 } else if a.w < 1300.0 { 180.0 } else { 250.0 }
+    v.text_field("search", if a.w < 1300.0 { "Search" } else { "Search commits  (Ctrl+F)" }, a.search, ui.FieldSpec { w: px(w), h: px(32.0), font: .Some(sans(13.0)), style: st }) { move change => .Search { change } }
+    v.on_key(.Enter, ui.Mods {}, .Hit { by: 1 })
+    v.on_key(.Enter, ui.Mods { shift: true }, .Hit { by: -1 })
+    v.on_key(.Down, ui.Mods {}, .Hit { by: 1 })
+    v.on_key(.Up, ui.Mods {}, .Hit { by: -1 })
+    v.on_key(.Escape, ui.Mods {}, .ClearSearch)
+}
+
+fn sidebar(mut v: ui.View<Msg>, a: App) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.stack("side", ui.Box { style: st, w: px(a.side_w()), h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, a.body_h()), fill: rgb(LINE), pin_x: .End })
+        rows(mut v, "refs", a, .Side, NO_TICKS) { mut v, i =>
+            match a.side[i] {
+                .Head(kind) => side_head(mut v, a, i, kind)
+                .Item(item) => side_item(mut v, a, i, item)
+            }
+        }
+    }
+}
+
+fn side_head(mut v: ui.View<Msg>, a: App, i: u64, kind: RefKind) {
+    let (glyph, label) = match kind {
+        .Local => (I_LAPTOP, "LOCAL"), .Remote => (I_CLOUD, "REMOTE"), .Tag => (I_TAG, "TAGS"), .Stash => (I_STASH, "STASHES")
+    }
+    let folded = a.folded[kind_ix(kind)]
+    let st = v.style(ui.Style { hover_bg: .Some(rgb(HOVER)) })
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(SIDE_ROW_H) }) { mut v =>
+        ink(mut v, if folded { I_RIGHT } else { I_DOWN }, 8.0, 0.0, 14.0, SIDE_ROW_H, icon(7.5), rgb(FAINT))
+        ink(mut v, glyph, 24.0, 0.0, 16.0, SIDE_ROW_H, icon(11.5), rgb(MUTED))
+        ink(mut v, label, 46.0, 0.0, 120.0, SIDE_ROW_H, bold(10.5), rgb(MUTED))
+        ink(mut v, commas(a.ref_count(kind)), 0.0, 0.0, a.side_w() - 22.0, SIDE_ROW_H, ui.Font { align: .Right, ..sans(11.0) }, rgb(FAINT))
+    }
+    v.on_click(.Fold { kind })
+}
+
+fn side_item(mut v: ui.View<Msg>, a: App, i: u64, item: u32) {
+    let k = item.to_u64()
+    let picked = a.row != NO_ROW && a.snap.refs[k].row == a.row
+    let head = a.snap.refs[k].head
+    let st = v.style(ui.Style { bg: .Some(if picked { rgb(RAISED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(HOVER)) })
+    let marks = ""
+    if a.snap.refs[k].ahead > 0 { marks.push("↑${a.snap.refs[k].ahead}") }
+    if a.snap.refs[k].behind > 0 { marks.push(if marks == "" { "" } else { " " }); marks.push("↓${a.snap.refs[k].behind}") }
+    let mw = if marks == "" { 0.0 } else { v.measure_text(marks, medium(11.0)) + 8.0 }
+    let font = if head { bold(12.5) } else { sans(12.5) }
+    let name = fit(mut v, a.snap.refs[k].name, a.side_w() - 46.0 - 24.0 - mw, font)
+    let color = if head { rgb(ACCENT) } else if a.snap.refs[k].row == NO_ROW { rgb(FAINT) } else {
+        lane_color(a.snap.history.rows[a.snap.refs[k].row.to_u64()].color)
+    }
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(SIDE_ROW_H) }) { mut v =>
+        if head {
+            ink(mut v, I_CHECK, 25.0, 0.0, 14.0, SIDE_ROW_H, icon(10.0), color)
+        } else { fill(mut v, 29.0, SIDE_ROW_H * 0.5 - 3.0, 6.0, 6.0, 3.0, color.with_alpha(0.9)) }
+        ink(mut v, name, 46.0, 0.0, a.side_w() - 60.0, SIDE_ROW_H, font, rgb(if head || picked { TEXT } else { MUTED }))
+        ink(mut v, marks, 0.0, 0.0, a.side_w() - 22.0, SIDE_ROW_H, ui.Font { align: .Right, ..medium(11.0) }, rgb(AMBER))
+    }
+    v.on_click(.Goto { item })
+    row_input(mut v, NO_ROW, item)
+}
+
+/// Double-click and right-click on a commit or a ref.
+fn row_input(mut v: ui.View<Msg>, row: u32, item: u32) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button is .Right { .Send(.Menu { row, item, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                else if button is .Left && clicks == 2 { if item == NO_ITEM { .Send(.Open { row }) } else { .Send(.Checkout { item }) } }
+                else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+fn status_bar(mut v: ui.View<Msg>, a: App) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 0.0) })
+    let faint = v.style(ui.Style { font: sans(11.5), color: .Some(rgb(FAINT)) })
+    let muted = v.style(ui.Style { font: sans(11.5), color: .Some(rgb(MUTED)) })
+    v.row("foot", ui.Box { style: st, w: .Fill, h: px(STATUS_H), gap: 14.0, align: .Center }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, a.w, 1.0), fill: rgb(LINE) })
+        if a.snap.root != "" {
+            if a.loading { ui.kit.spinner(mut v, "spin", 11.0, rgb(ACCENT)) }
+            let more = if a.snap.history.partial { "+" } else { "" }
+            v.text("n", if a.commit_count() == 1 { "1 commit" } else { "${commas(a.commit_count())}${more} commits" }, muted)
+            let time = if a.loading { "first page in ${a.first_ms} ms" } else if a.snap.first || a.first_ms == a.snap.ms { "loaded in ${a.snap.ms} ms" } else { "first page in ${a.first_ms} ms, all in ${a.snap.ms} ms" }
+            v.text("t", time, faint)
+        }
+        v.space()
+        if a.w > 1000.0 && a.snap.root != "" { v.text("k", "↑↓ commits     ←→ files     Ctrl+P go to anything     Ctrl+F search     Ctrl+O open", faint) }
+    }
+}
+
+fn toast(mut v: ui.View<Msg>, a: App) {
+    let .Some(t) = a.toast else { return }
+    let id = t.id
+    let busy = t.mood is .Busy
+    let color = match t.mood { .Good => rgb(GREEN), .Bad => rgb(RED), .Busy => rgb(BLUE) }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 10.0, corners: .Squircle, overlay: true, blocks_input: false
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45, pad: ui.Insets.xy(14.0, 10.0), fade_enter: true, fade_exit: true
+    })
+    let text = v.style(ui.Style { font: medium(13.0), color: .Some(rgb(TEXT)) })
+    let glyph = v.style(ui.Style { font: icon(12.0), color: .Some(color) })
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.space()
+        v.row_ix(id, ui.Box { style: st, w: .Hug, h: .Hug, max_w: 620.0, gap: 10.0, align: .Center }) { mut v =>
+            if busy { ui.kit.spinner(mut v, "spin", 13.0, color) } else { v.text("icon", if t.mood is .Good { I_CHECK } else { I_WARN }, glyph) }
+            v.text("text", t.text, text)
+        }
+        v.spacer("gap", .Fill, px(STATUS_H + 16.0))
+    }
+}

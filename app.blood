@@ -1,0 +1,1031 @@
+/// What the window shows and how it changes. Nothing here draws or runs Git: `App.on` changes the
+/// state and leaves requests in `outbox`, and `App.receive` takes the workers' answers.
+namespace bloodline
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Commits, Side, Files, Diff, Pick }
+
+/// Where a list is scrolled. A new `jump` lands at once instead of gliding there.
+@derive(Copy)
+pub struct Scroll {
+    pub at: f32 = 0.0
+    pub jump: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SideRow { Head(RefKind), Item(u32) }
+
+/// A row of the panel that lists uncommitted files.
+@derive(Copy, Eq, Show)
+pub enum WorkRow { Head { staged: bool }, File { staged: bool, ix: u32 }, None { staged: bool } }
+
+@derive(Copy, Eq, Show)
+pub enum Overlay {
+    None
+    /// The menu of the commit at `row`, or of the ref `item`.
+    Menu { row: u32, item: u32, x: f32, y: f32 }
+    Branch { row: u32 }
+    Palette
+    Picker
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mood { Good, Bad, Busy }
+
+pub struct Toast {
+    pub text: str
+    pub mood: Mood
+    pub id: u64
+}
+
+/// One line of the command palette.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Fetch, Pull, Push, NewBranch, Stash, Pop, OpenRepo, GoHead, Changes, StageAll, Refresh
+    Ref(u32)
+    Commit(u32)
+}
+
+pub enum Msg {
+    Poll
+    Tick
+    Resized { w: f32, h: f32, focused: bool }
+    Select { row: u32 }
+    Open { row: u32 }
+    Work
+    Step { by: i64 }
+    Edge { last: bool }
+    Head
+    Wheel { pane: Pane, dx: f32, dy: f32 }
+    Grab { pane: Pane, ratio: f32 }
+    Menu { row: u32, item: u32, x: f32, y: f32 }
+    Close
+    Fold { kind: RefKind }
+    Goto { item: u32 }
+    Checkout { item: u32 }
+    Detach { row: u32 }
+    File { ix: u32 }
+    WorkFile { staged: bool, ix: u32 }
+    NextFile { by: i64 }
+    CloseDiff
+    Copy { text: str }
+    Search { change: ui.FieldChange }
+    FocusSearch
+    ClearSearch
+    Hit { by: i64 }
+    Title { change: ui.FieldChange }
+    Body { change: ui.FieldChange }
+    Commit
+    Stage { staged: bool, ix: u32 }
+    StageAll { staged: bool }
+    Fetch
+    Pull
+    Push
+    Merge { item: u32 }
+    Pick { row: u32 }
+    Revert { row: u32 }
+    Stash
+    Pop
+    AskBranch { row: u32 }
+    Name { change: ui.FieldChange }
+    Create
+    Palette
+    Query { change: ui.FieldChange }
+    PaletteStep { by: i64 }
+    PaletteRun { ix: u64 }
+    Picker
+    Path { change: ui.FieldChange }
+    Browse { dir: str }
+    OpenTyped
+    OpenRepo { dir: str }
+    ToastDone { id: u64 }
+}
+
+/// The row meaning "uncommitted changes" rather than a commit.
+pub const WORK: u32 = 4_294_967_294
+const NO_ITEM: u32 = 4_294_967_295
+
+pub struct App {
+    // The window.
+    pub w: f32 = 1360.0
+    pub h: f32 = 860.0
+    pub focused: bool = true
+    pub now: i64 = 0
+    pub zone: i64 = 0
+
+    // The repository.
+    pub dir: str = ""
+    pub ticket: u64 = 0
+    pub snap: Snapshot = Snapshot {}
+    pub first_ms: u64 = 0
+    pub status: Status = Status {}
+    pub has_status: bool = false
+    /// Select the checked-out commit once the history has it.
+    pub follow: bool = false
+    pub loading: bool = false
+    pub error: str = ""
+
+    // What is selected.
+    pub row: u32 = NO_ROW
+    pub sha: str = ""
+    pub detail: Detail = Detail {}
+    pub target: Target = Target {}
+    pub file: u32 = NO_ITEM
+    pub diff_open: bool = false
+    pub diff_ready: bool = false
+    pub diff: Diff = Diff {}
+    pub diff_x: f32 = 0.0
+
+    // Lists.
+    pub scrolls: [Scroll; 5] = [Scroll {}; 5]
+    pub side: Vec<SideRow> = []
+    pub folded: [bool; 4] = [false, false, true, false]
+
+    // Search.
+    pub search: ui.TextField = ui.TextField {}
+    pub hits: Vec<u32> = []
+    pub hit: u64 = 0
+
+    // The commit form.
+    pub title: ui.TextField = ui.TextField {}
+    pub body: ui.TextField = ui.TextField {}
+    pub committing: bool = false
+
+    // Overlays.
+    pub overlay: Overlay = .None
+    pub name: ui.TextField = ui.TextField {}
+    pub query: ui.TextField = ui.TextField {}
+    pub commands: Vec<Command> = []
+    pub command: u64 = 0
+    pub path: ui.TextField = ui.TextField {}
+    pub folders: Vec<Folder> = []
+    pub folder_error: str = ""
+    pub browsing: str = ""
+    pub recent: Vec<str> = []
+    pub home: str = ""
+
+    pub toast: Option<Toast> = .None
+    pub toasts: u64 = 0
+    /// Commands still running.
+    pub running: u64 = 0
+
+    // For the main loop to carry out.
+    pub outbox: Vec<Ask> = []
+    pub waiting: u64 = 0
+    pub copy: str = ""
+    pub focus: str = ""
+    pub remember: bool = false
+}
+
+fn Pane.ix(p: Pane) -> u64 { match p { .Commits => 0, .Side => 1, .Files => 2, .Diff => 3, .Pick => 4 } }
+
+pub fn App.scroll(a: App, p: Pane) -> Scroll { a.scrolls[p.ix()] }
+
+fn App.ask(mut a: App, move ask: Ask) { a.outbox.push(move ask) }
+
+/// Whether the working tree has anything to commit.
+pub fn App.dirty(a: App) -> bool { a.status.staged.len() + a.status.unstaged.len() > 0 }
+
+/// Rows above the first commit.
+pub fn App.lead(a: App) -> u64 { if a.dirty() { 1 } else { 0 } }
+
+pub fn App.commit_count(a: App) -> u64 { a.snap.history.rows.len() }
+
+// Sizes that both drawing and scrolling need.
+
+pub fn App.body_h(a: App) -> f32 { std.num.max(a.h - TOOLBAR_H - STATUS_H, 60.0) }
+pub fn App.diff_h(a: App) -> f32 { if a.diff_open { std.f32.round(a.body_h() * 0.56) } else { 0.0 } }
+pub fn App.side_w(a: App) -> f32 { if a.w < 900.0 { 0.0 } else { SIDE_W } }
+pub fn App.panel_w(a: App) -> f32 { if a.w < 720.0 { 0.0 } else { PANEL_W } }
+
+/// Lines `text` wraps to when a line holds about `cols` characters.
+fn wrapped(text: str, cols: u64) -> u64 {
+    let n: u64 = 0
+    for line in text.split("\n") { n += std.num.max((std.text.char_count(line) + cols - 1) / cols, 1) }
+    n
+}
+
+/// The commit message without its first paragraph.
+pub fn body_after_subject(text: str) -> str {
+    match std.text.find_sub_in(text, 0, text.len, "\n\n") { .Some(at) => reflow(text[at + 2..].trim()), .None => "" }
+}
+
+/// Joins lines that were only broken to fit 72 columns, so the panel can wrap them to its own
+/// width. Lists, quotes, code and trailers such as `Fixes: #1` keep their lines.
+pub fn reflow(text: str) -> str {
+    let out = ""
+    let before = ""
+    for line in text.lines() {
+        let s: [u8] = line
+        let word = std.text.find_byte_in(line, 0, line.len, ' ')
+        let plain = s.len > 0 && s[0] != ' ' && s[0] != '\t' && s[0] != '-' && s[0] != '*' && s[0] != '#' && s[0] != '>' && s[0] != '|'
+            && s[word - 1] != ':' && !(s[0] >= '0' && s[0] <= '9' && word < s.len)
+        // The line before was full: this line's first word would not have fitted on it.
+        let full = before != "" && !before.starts_with(" ") && !before.starts_with("\t") && std.text.char_count(before) + 1 + word >= 64
+        if out != "" { out.push(if plain && full { " " } else { "\n" }) }
+        out.push(line)
+        before = line.clone()
+    }
+    out
+}
+
+/// The height of the message at the top of the commit panel.
+pub fn App.message_h(a: App) -> f32 {
+    if a.row == NO_ROW || a.row == WORK { return 0.0 }
+    let subject = a.snap.history.subject(a.row.to_u64()).to_owned()
+    let h = 21.0 * wrapped(subject, 42).to_f32()
+    let body = if a.detail.sha == a.sha { body_after_subject(a.detail.body) } else { "" }
+    if body != "" { h += 10.0 + 18.0 * wrapped(body, 54).to_f32() }
+    std.num.min(h + 4.0, std.num.max(a.body_h() * 0.34, 60.0))
+}
+
+const PANEL_HEAD_H: f32 = 74.0
+const PANEL_META_H: f32 = 74.0
+const WORK_HEAD_H: f32 = 52.0
+const FORM_H: f32 = 142.0
+
+/// The height a list shows at once.
+pub fn App.view_h(a: App, p: Pane) -> f32 {
+    let h = match p {
+        .Commits => a.body_h() - HEAD_H - a.diff_h()
+        .Side => a.body_h()
+        .Files => if a.row == WORK { a.body_h() - WORK_HEAD_H - FORM_H } else {
+            a.body_h() - PANEL_HEAD_H - a.message_h() - PANEL_META_H
+        }
+        .Diff => a.diff_h() - 40.0
+        .Pick => pick_h(a)
+    }
+    std.num.max(h, 20.0)
+}
+
+fn pick_h(a: App) -> f32 { std.num.clamp(a.h - 330.0, 120.0, 420.0) }
+
+pub fn App.count(a: App, p: Pane) -> u64 {
+    match p {
+        .Commits => a.lead() + a.commit_count()
+        .Side => a.side.len()
+        .Files => if a.row == WORK { a.work_count() } else if a.detail.sha == a.sha { a.detail.files.len() } else { 0 }
+        .Diff => a.diff.lines.len()
+        .Pick => a.folders.len()
+    }
+}
+
+pub fn row_h(p: Pane) -> f32 {
+    match p { .Commits => ROW_H, .Side => SIDE_ROW_H, .Files => FILE_ROW_H, .Diff => LINE_H, .Pick => PICK_ROW_H }
+}
+
+pub fn App.max_scroll(a: App, p: Pane) -> f32 {
+    std.num.max(a.count(p).to_f32() * row_h(p) - a.view_h(p), 0.0)
+}
+
+fn App.scroll_to(mut a: App, p: Pane, at: f32, jump: bool) {
+    let top = std.num.clamp(at, 0.0, a.max_scroll(p))
+    let i = p.ix()
+    // A long glide would only be a blur.
+    if jump || std.f32.abs(top - a.scrolls[i].at) > a.view_h(p) * 3.0 { a.scrolls[i].jump += 1 }
+    a.scrolls[i].at = top
+}
+
+/// Scrolls just enough to show line `ix`, or centres it when it was far away.
+fn App.reveal(mut a: App, p: Pane, ix: u64) {
+    let y = ix.to_f32() * row_h(p)
+    let at = a.scrolls[p.ix()].at
+    let view = a.view_h(p)
+    if y >= at + row_h(p) && y + row_h(p) * 2.0 <= at + view { return }
+    if y < at - view || y > at + view * 2.0 { a.scroll_to(p, y - view * 0.4, false); return }
+    if y < at + row_h(p) { a.scroll_to(p, y - row_h(p), false) } else { a.scroll_to(p, y + row_h(p) * 2.0 - view, false) }
+}
+
+// The uncommitted files panel: a heading, the unstaged files, a heading, the staged files.
+
+pub fn App.work_count(a: App) -> u64 {
+    2 + std.num.max(a.status.unstaged.len(), 1) + std.num.max(a.status.staged.len(), 1)
+}
+
+pub fn App.work_row(a: App, ix: u64) -> WorkRow {
+    if ix == 0 { return .Head { staged: false } }
+    let u = a.status.unstaged.len()
+    let split = std.num.max(u, 1) + 1
+    if ix < split { return if u == 0 { WorkRow.None { staged: false } } else { WorkRow.File { staged: false, ix: (ix - 1).to_u32() } } }
+    if ix == split { return .Head { staged: true } }
+    if a.status.staged.len() == 0 { return .None { staged: true } }
+    .File { staged: true, ix: (ix - split - 1).to_u32() }
+}
+
+fn App.work_file(a: App, staged: bool, ix: u32) -> Option<FileChange> {
+    let list = if staged { a.status.staged.view_of() } else { a.status.unstaged.view_of() }
+    if ix.to_u64() >= list.len { return .None }
+    .Some(list[ix.to_u64()].clone())
+}
+
+/// The refs of the sidebar in the order they are shown.
+fn App.build_side(mut a: App) {
+    let side: Vec<SideRow> = []
+    let kinds: [RefKind; 4] = [.Local, .Remote, .Tag, .Stash]
+    for k in 0..4u64 {
+        let items: Vec<SideRow> = []
+        for i in 0..a.snap.refs.len() {
+            if a.snap.refs[i].kind != kinds[k] { continue }
+            if !a.snap.refs[i].head { items.push(.Item(i.to_u32())) }
+        }
+        if items.is_empty() && k != 0 { continue }
+        side.push(.Head(kinds[k]))
+        if a.folded[k] { continue }
+        if k == 0 && a.head() is .Some(i) { side.push(.Item(i.to_u32())) }
+        for x in items { side.push(x) }
+    }
+    a.side = move side
+}
+
+fn kind_ix(k: RefKind) -> u64 { match k { .Local => 0, .Remote => 1, .Tag => 2, .Stash => 3 } }
+
+pub fn App.ref_count(a: App, k: RefKind) -> u64 {
+    let n: u64 = 0
+    for r in a.snap.refs { if r.kind == k { n += 1 } }
+    n
+}
+
+/// The checked-out branch, unless HEAD is detached or nothing is committed yet.
+pub fn App.head(a: App) -> Option<u64> {
+    for i in 0..a.snap.refs.len() { if a.snap.refs[i].head { return .Some(i) } }
+    .None
+}
+
+/// The row of the checked-out commit, or `NO_ROW`.
+pub fn App.head_row(a: App) -> u32 {
+    if a.head() is .Some(i) { return a.snap.refs[i].row }
+    a.snap.history.find(a.status.head)
+}
+
+pub fn App.branch_name(a: App) -> str {
+    if a.head() is .Some(i) { return a.snap.refs[i].name.clone() }
+    if a.status.detached { return "Detached at ${a.status.head[0..std.num.min(a.status.head.len, 7)]}" }
+    if a.status.branch != "" { return a.status.branch.clone() }
+    "No branch"
+}
+
+pub fn repo_name(dir: str) -> str {
+    let d: [u8] = dir
+    let end = d.len
+    while end > 0 && (d[end - 1] == '/' || d[end - 1] == '\\') { end -= 1 }
+    let from = end
+    while from > 0 && d[from - 1] != '/' && d[from - 1] != '\\' { from -= 1 }
+    if from == end { dir.clone() } else { dir[from..end].clone() }
+}
+
+// Opening and loading.
+
+pub fn App.open(mut a: App, dir: str) {
+    a.ticket += 1
+    a.dir = dir.clone()
+    a.snap = Snapshot {}
+    a.status = Status {}
+    a.has_status = false
+    a.loading = true
+    a.error = ""
+    a.overlay = .None
+    a.side = []
+    a.scrolls = [Scroll {}; 5]
+    a.search.set("")
+    a.hits = []
+    a.title.set("")
+    a.body.set("")
+    a.clear_selection()
+    a.ask(.Load { ticket: a.ticket, dir: dir.clone() })
+    a.ask(.Status { ticket: a.ticket, dir: dir.clone() })
+}
+
+fn App.clear_selection(mut a: App) {
+    a.row = NO_ROW
+    a.sha = ""
+    a.detail = Detail {}
+    a.close_diff()
+}
+
+fn App.close_diff(mut a: App) {
+    a.diff_open = false
+    a.diff_ready = false
+    a.diff = Diff {}
+    a.target = Target {}
+    a.file = NO_ITEM
+}
+
+fn App.refresh(mut a: App) {
+    if a.dir == "" || a.loading { return }
+    a.ask(.Refresh { ticket: a.ticket, dir: a.dir.clone() })
+    a.ask(.Status { ticket: a.ticket, dir: a.dir.clone() })
+}
+
+/// Takes an answer. One from a repository that is no longer open is dropped.
+pub fn App.receive(mut a: App, move answer: Answer) {
+    match move answer {
+        .Handled { n } => a.waiting -= std.num.min(n, a.waiting)
+        .Failed { ticket, text } => if ticket == a.ticket {
+            a.loading = false
+            a.error = move text
+            if a.browsing == "" { a.browse(a.home.clone()) }
+        }
+        .Loaded { ticket, snap } => if ticket == a.ticket { a.loaded(move snap) }
+        .Status { ticket, status } => if ticket == a.ticket { a.new_status(move status) }
+        .Files { ticket, detail } => if ticket == a.ticket && detail.sha == a.sha { a.detail = move detail }
+        .Diff { ticket, diff } => if ticket == a.ticket && a.diff_open && diff.path == a.target.path {
+            a.diff = move diff
+            a.diff_ready = true
+            let max = a.max_scroll(.Diff)
+            if a.scrolls[3].at > max { a.scroll_to(.Diff, max, true) }
+        }
+        .Ran { ticket, ok, text, op } => {
+            a.running -= std.num.min(1u64, a.running)
+            if ticket != a.ticket { return }
+            if !ok || text == NOTHING_NEW { a.follow = false }
+            if op == "Committing" {
+                a.committing = false
+                if ok {
+                    a.title.set("")
+                    a.body.set("")
+                }
+            }
+            if text != "" { a.say(text, if ok { Mood.Good } else { Mood.Bad }) } else if a.toast is .Some(t) && t.mood is .Busy { a.toast = .None }
+            a.ask(.Refresh { ticket, dir: a.dir.clone() })
+            a.ask(.Status { ticket, dir: a.dir.clone() })
+        }
+        .Folders { dir, items, error } => if dir == a.browsing {
+            a.folders = move items
+            a.folder_error = move error
+            a.scrolls[4] = Scroll { jump: a.scrolls[4].jump + 1 }
+        }
+    }
+}
+
+fn App.loaded(mut a: App, move snap: Snapshot) {
+    let fresh = a.snap.history.rows.is_empty()
+    if fresh || !a.loading { a.first_ms = snap.ms }
+    a.loading = snap.first
+    a.error = ""
+    if a.dir != snap.root {
+        a.dir = snap.root.clone()
+        a.remember = true
+    } else if fresh { a.remember = true }
+    a.snap = move snap
+    a.build_side()
+    a.find_hits()
+    if a.follow && a.running == 0 && a.head_row() != NO_ROW {
+        a.follow = false
+        a.clear_selection()
+        a.select_line(a.lead() + a.head_row().to_u64())
+        return
+    }
+    if a.row == WORK { return }
+    if a.sha != "" {
+        // Keep looking at the same commit, wherever it is now.
+        let old = a.row
+        a.row = a.snap.history.find(a.sha)
+        if a.row == NO_ROW {
+            if !a.loading { a.clear_selection() }
+        } else if old != NO_ROW && old != a.row {
+            a.scrolls[0].at += (a.row.to_f32() - old.to_f32()) * ROW_H
+            a.scroll_to(.Commits, a.scrolls[0].at, true)
+        }
+    } else if fresh && a.commit_count() > 0 {
+        let head = a.head_row()
+        a.select(if head == NO_ROW { 0 } else { head })
+        if head != NO_ROW && head > 12 { a.reveal(.Commits, a.lead() + head.to_u64()) }
+    }
+}
+
+fn App.new_status(mut a: App, move status: Status) {
+    let lead = a.lead()
+    let moved = a.has_status && a.status.head != status.head
+    a.status = move status
+    a.has_status = true
+    if a.lead() != lead && a.scrolls[0].at > 0.0 { a.scroll_to(.Commits, a.scrolls[0].at + (a.lead().to_f32() - lead.to_f32()) * ROW_H, true) }
+    if moved && a.head() is .None { a.ask(.Load { ticket: a.ticket, dir: a.dir.clone() }) }
+    if a.row != WORK { return }
+    if !a.dirty() {
+        a.clear_selection()
+        if a.commit_count() > 0 { a.select(std.num.min(a.head_row(), (a.commit_count() - 1).to_u32())) }
+        return
+    }
+    if !a.diff_open { return }
+    // The open file may have moved between the two lists, changed, or gone.
+    let staged = a.target.side is .Staged
+    let list = if staged { a.status.staged.view_of() } else { a.status.unstaged.view_of() }
+    let at = NO_ITEM
+    for i in 0..list.len { if list[i].path == a.target.path { at = i.to_u32() } }
+    if at == NO_ITEM { a.close_diff() } else { a.show_work_file(staged, at, false) }
+}
+
+// Selecting.
+
+fn App.select(mut a: App, row: u32) {
+    if row == WORK {
+        if a.row != WORK { a.clear_selection() }
+        a.row = WORK
+        a.scrolls[2] = Scroll { jump: a.scrolls[2].jump + 1 }
+        return
+    }
+    if row.to_u64() >= a.commit_count() || row == a.row { return }
+    let h = a.snap.history
+    a.row = row
+    a.sha = h.sha(row.to_u64()).to_owned()
+    a.close_diff()
+    a.scrolls[2] = Scroll { jump: a.scrolls[2].jump + 1 }
+    a.ask(.Files { ticket: a.ticket, dir: a.dir.clone(), sha: a.sha.clone(), parent: a.parent_sha(row) })
+}
+
+/// The first parent, or "" for the first commit of a history.
+fn App.parent_sha(a: App, row: u32) -> str {
+    let r = a.snap.history.rows[row.to_u64()]
+    if r.par0 == r.par1 { return "" }
+    // `%H%x1f%P`: the parents start one byte after the commit's own name.
+    let from = r.sha.to_u64() + a.snap.history.sha_len.to_u64() + 1
+    a.snap.history.text[from..from + a.snap.history.sha_len.to_u64()].clone()
+}
+
+/// Moves the selection by `by` lines and keeps it in view.
+fn App.step(mut a: App, by: i64) {
+    let n = a.count(.Commits)
+    if n == 0 { return }
+    let at: i64 = if a.row == NO_ROW { -1 } else if a.row == WORK { 0 } else { (a.lead() + a.row.to_u64()).to_i64() }
+    let next = std.num.clamp(at + by, 0, n.to_i64() - 1).to_u64()
+    a.select_line(next)
+}
+
+fn App.select_line(mut a: App, line: u64) {
+    if line < a.lead() { a.select(WORK) } else { a.select((line - a.lead()).to_u32()) }
+    a.reveal(.Commits, line)
+}
+
+fn App.show_file(mut a: App, ix: u32) {
+    if ix.to_u64() >= a.detail.files.len() { return }
+    let f = a.detail.files[ix.to_u64()].clone()
+    a.file = ix
+    a.show_diff(Target { path: move f.path, old_path: move f.old_path, side: .Commit { sha: a.sha.clone(), parent: a.parent_sha(a.row) } }, true)
+}
+
+fn App.show_work_file(mut a: App, staged: bool, ix: u32, fresh: bool) {
+    let .Some(f) = a.work_file(staged, ix) else { return }
+    a.file = ix
+    let side: Side = if staged { .Staged } else if f.change is .Untracked { .Untracked } else { .Unstaged }
+    a.show_diff(Target { path: move f.path, old_path: move f.old_path, side: move side }, fresh)
+}
+
+fn App.show_diff(mut a: App, move t: Target, fresh: bool) {
+    let was_open = a.diff_open
+    a.diff_open = true
+    if fresh {
+        a.diff_ready = false
+        a.diff_x = 0.0
+        a.scrolls[3] = Scroll { jump: a.scrolls[3].jump + 1 }
+    }
+    a.ask(.Diff { ticket: a.ticket, dir: a.dir.clone(), target: Target { path: t.path.clone(), old_path: t.old_path.clone(), side: t.side.clone() } })
+    a.target = move t
+    if !was_open && a.row != NO_ROW { a.reveal(.Commits, if a.row == WORK { 0 } else { a.lead() + a.row.to_u64() }) }
+}
+
+fn App.next_file(mut a: App, by: i64) {
+    if a.row == WORK {
+        let staged = a.target.side is .Staged
+        let n = if staged { a.status.staged.len() } else { a.status.unstaged.len() }
+        if n == 0 { return }
+        let next = if a.file == NO_ITEM { 0 } else { std.num.clamp(a.file.to_i64() + by, 0, n.to_i64() - 1) }
+        a.show_work_file(staged, next.to_u32(), true)
+        return
+    }
+    let n = a.detail.files.len()
+    if n == 0 || a.detail.sha != a.sha { return }
+    let next = if a.file == NO_ITEM { 0 } else { std.num.clamp(a.file.to_i64() + by, 0, n.to_i64() - 1) }
+    a.show_file(next.to_u32())
+    a.reveal(.Files, next.to_u64())
+}
+
+// Searching.
+
+/// Whether `text[from..to]` holds `needle`, whose letters are lower case, ignoring ASCII case.
+fn holds(text: [u8], from: u64, to: u64, needle: [u8]) -> bool {
+    if needle.len == 0 || to < from + needle.len { return false }
+    let first = needle[0]
+    let last = to - needle.len
+    let i = from
+    while i <= last {
+        if std.text.ascii_lower(text[i]) == first {
+            let j: u64 = 1
+            while j < needle.len && std.text.ascii_lower(text[i + j]) == needle[j] { j += 1 }
+            if j == needle.len { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Every commit whose message, author or name matches, newest first.
+pub fn search(h: History, query: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let q = query.trim().lower()
+    if q == "" { return out }
+    let text: [u8] = h.text
+    let needle: [u8] = q
+    let hex = needle.len >= 4 && needle.len <= h.sha_len.to_u64()
+    for i in 0..h.rows.len() {
+        let r = h.rows[i]
+        let hit = holds(text, r.author.to_u64(), r.end.to_u64(), needle)
+        if !hit && hex { hit = holds(text, r.sha.to_u64(), r.sha.to_u64() + needle.len, needle) }
+        if hit { out.push(i.to_u32()) }
+    }
+    out
+}
+
+fn App.find_hits(mut a: App) {
+    a.hits = search(a.snap.history, a.search.value)
+    a.hit = 0
+}
+
+/// Whether `row` matches the search.
+pub fn App.is_hit(a: App, row: u32) -> bool {
+    let lo: u64 = 0
+    let hi = a.hits.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.hits[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo < a.hits.len() && a.hits[lo] == row
+}
+
+pub fn App.searching(a: App) -> bool { a.search.value.trim() != "" }
+
+fn App.go_hit(mut a: App, at: u64) {
+    if at >= a.hits.len() { return }
+    a.hit = at
+    a.select(a.hits[at])
+    a.reveal(.Commits, a.lead() + a.hits[at].to_u64())
+}
+
+// Commands.
+
+fn App.say(mut a: App, text: str, mood: Mood) {
+    a.toasts += 1
+    a.toast = .Some(Toast { text: text.clone(), mood, id: a.toasts })
+}
+
+fn App.run(mut a: App, move op: Op) {
+    if a.dir == "" { return }
+    a.running += 1
+    a.follow = op.moves
+    if op.done != "" { a.say("${op.busy}…", .Busy) }
+    a.ask(.Run { ticket: a.ticket, dir: a.dir.clone(), op: move op })
+}
+
+fn App.push(mut a: App) {
+    let .Some(i) = a.head() else { a.say("Check out a branch before you push.", .Bad); return }
+    if a.snap.refs[i].upstream != "" && !a.snap.refs[i].gone { a.run(Op.push("")); return }
+    a.run(Op.push(a.default_remote()))
+}
+
+/// The remote a new branch goes to: `origin`, or else the first one.
+fn App.default_remote(a: App) -> str {
+    let first = ""
+    for r in a.snap.refs {
+        if r.kind != RefKind.Remote { continue }
+        let slash = std.text.find_byte_in(r.name, 0, r.name.len, '/')
+        let remote = r.name[0..slash].clone()
+        if remote == "origin" { return remote }
+        if first == "" { first = move remote }
+    }
+    if first == "" { "origin" } else { first }
+}
+
+fn App.checkout(mut a: App, item: u32) {
+    if item.to_u64() >= a.snap.refs.len() { return }
+    let kind = a.snap.refs[item.to_u64()].kind
+    let name = a.snap.refs[item.to_u64()].name.clone()
+    let sha = a.snap.refs[item.to_u64()].sha.clone()
+    if a.snap.refs[item.to_u64()].head { return }
+    match kind {
+        .Local => a.run(Op.switch_to(name))
+        .Remote => {
+            let local = name[std.num.min(std.text.find_byte_in(name, 0, name.len, '/') + 1, name.len)..].clone()
+            for r in a.snap.refs {
+                if r.kind is .Local && r.name == local { a.run(Op.switch_to(local)); return }
+            }
+            a.run(Op.track(name, local))
+        }
+        .Tag => a.run(Op.detach(sha))
+        .Stash => a.pop()
+    }
+}
+
+fn App.merge(mut a: App, item: u32) {
+    if item.to_u64() >= a.snap.refs.len() { return }
+    let op = Op.merge(a.snap.refs[item.to_u64()])
+    a.run(move op)
+}
+
+/// The commit at `row` and its parent, when it has exactly one: only those can be repeated or undone.
+pub fn App.single(a: App, row: u32) -> Option<(str, str)> {
+    if row.to_u64() >= a.commit_count() { return .None }
+    let r = a.snap.history.rows[row.to_u64()]
+    if r.par1 - r.par0 != 1 { return .None }
+    let up = a.snap.history.parents[r.par0.to_u64()]
+    if up == NO_ROW { return .None }
+    .Some((a.snap.history.sha(row.to_u64()).to_owned(), a.snap.history.sha(up.to_u64()).to_owned()))
+}
+
+fn App.stash(mut a: App) {
+    if a.dirty() { a.run(Op.stash()) } else { a.say("Nothing to stash.", .Good) }
+}
+
+fn App.pop(mut a: App) {
+    if a.status.stashes > 0 { a.run(Op.pop()) } else { a.say("There is no stash.", .Good) }
+}
+
+// The command palette.
+
+pub fn App.command_label(a: App, c: Command) -> str {
+    match c {
+        .Fetch => "Fetch all remotes"
+        .Pull => "Pull"
+        .Push => "Push"
+        .NewBranch => "Create a branch here"
+        .Stash => "Stash every change"
+        .Pop => "Restore the newest stash"
+        .OpenRepo => "Open another repository"
+        .GoHead => "Go to the checked-out commit"
+        .Changes => "Show uncommitted changes"
+        .StageAll => "Stage every change"
+        .Refresh => "Reload"
+        .Ref(i) => a.snap.refs[i.to_u64()].name.clone()
+        .Commit(i) => a.snap.history.subject(i.to_u64()).to_owned()
+    }
+}
+
+/// How well `text` matches `query`, whose letters are lower case: 0 for not at all, more for a
+/// closer match. Letters must follow on or start a word, with one exception.
+pub fn score(text: str, query: str) -> u64 {
+    let q: [u8] = query
+    let t: [u8] = text
+    if q.len == 0 { return 1 }
+    let total: u64 = 0
+    let run: u64 = 0
+    let j: u64 = 0
+    let loose: u64 = 0
+    for i in 0..t.len {
+        if j >= q.len { break }
+        if std.text.ascii_lower(t[i]) == q[j] {
+            run += 1
+            let start = i == 0 || t[i - 1] == ' ' || t[i - 1] == '/' || t[i - 1] == '-' || t[i - 1] == '_'
+            total += run * 4 + (if start { 12 } else { 0 })
+            if run == 1 && !start { loose += 1 }
+            j += 1
+        } else { run = 0 }
+    }
+    if j < q.len || loose > 1 { 0 } else { total * 100 / (t.len + 20) + 1 }
+}
+
+const MAX_COMMANDS: u64 = 9
+
+fn App.find_commands(mut a: App) {
+    let q = a.query.value.trim().lower()
+    let found: Vec<(u64, Command)> = []
+    let fixed: [Command; 11] = [.Fetch, .Pull, .Push, .NewBranch, .Stash, .Pop, .Changes, .StageAll, .GoHead, .OpenRepo, .Refresh]
+    for c in fixed {
+        let n = score(a.command_label(c), q)
+        if n > 0 { found.push((n, c)) }
+    }
+    for i in 0..a.snap.refs.len() {
+        let n = score(a.snap.refs[i].name, q)
+        if n > 0 { found.push((n + (if a.snap.refs[i].kind is .Local { 6 } else { 0 }), .Ref(i.to_u32()))) }
+    }
+    if q != "" { found.sort_by(|x, y| y.0.cmp(x.0)) }
+    let out: Vec<Command> = []
+    for f in found { if out.len() < MAX_COMMANDS { out.push(f.1) } }
+    if q.len >= 3 && out.len() < MAX_COMMANDS {
+        for row in search(a.snap.history, q) { if out.len() < MAX_COMMANDS { out.push(.Commit(row)) } }
+    }
+    a.commands = move out
+    a.command = 0
+}
+
+fn App.run_command(mut a: App, c: Command) {
+    a.overlay = .None
+    match c {
+        .Fetch => a.run(Op.fetch())
+        .Pull => a.run(Op.pull())
+        .Push => a.push()
+        .NewBranch => a.ask_branch(if a.row == WORK || a.row == NO_ROW { a.head_row() } else { a.row })
+        .Stash => a.stash()
+        .Pop => a.pop()
+        .OpenRepo => a.show_picker()
+        .GoHead => a.go_head()
+        .Changes => if a.dirty() { a.select_line(0) } else { a.say("Nothing has changed.", .Good) }
+        .StageAll => a.stage_all(false)
+        .Refresh => a.ask(.Load { ticket: a.ticket, dir: a.dir.clone() })
+        .Ref(i) => a.goto(i)
+        .Commit(i) => a.select_line(a.lead() + i.to_u64())
+    }
+}
+
+fn App.goto(mut a: App, item: u32) {
+    if item.to_u64() >= a.snap.refs.len() { return }
+    let row = a.snap.refs[item.to_u64()].row
+    if row == NO_ROW { a.say("That commit isn't loaded.", .Bad) } else { a.select_line(a.lead() + row.to_u64()) }
+}
+
+fn App.go_head(mut a: App) {
+    let row = a.head_row()
+    if row != NO_ROW { a.select_line(a.lead() + row.to_u64()) }
+}
+
+fn App.ask_branch(mut a: App, row: u32) {
+    if row == NO_ROW { return }
+    a.name.set("")
+    a.overlay = .Branch { row }
+    a.focus = "name"
+}
+
+fn App.stage_all(mut a: App, staged: bool) {
+    let list = if staged { a.status.staged.clone() } else { a.status.unstaged.clone() }
+    if list.is_empty() { return }
+    a.run(if staged { Op.unstage(list) } else { Op.stage(list) })
+}
+
+/// Why committing isn't possible yet, or "".
+pub fn App.commit_problem(a: App) -> str {
+    if a.status.staged.is_empty() { return "Stage a file first" }
+    if a.title.value.trim() == "" { return "Write a summary" }
+    ""
+}
+
+fn App.commit(mut a: App) {
+    if a.committing || a.commit_problem() != "" { return }
+    let text = a.title.value.trim()
+    if a.body.value.trim() != "" { text = "${text}\n\n${a.body.value.trim()}" }
+    a.committing = true
+    a.run(Op.commit(text))
+    // With files left over, the next commit comes first.
+    a.follow = a.status.unstaged.is_empty()
+}
+
+fn App.show_picker(mut a: App) {
+    a.overlay = .Picker
+    a.focus = "path"
+    let from = if a.browsing != "" { a.browsing.clone() } else if a.dir != "" { std.path.parent(a.dir) ?? "" } else { "" }
+    a.browse(from)
+}
+
+pub fn App.browse(mut a: App, dir: str) {
+    a.browsing = dir.clone()
+    a.path.set(dir)
+    a.folder_error = ""
+    if dir != "" { a.ask(.Browse { dir: dir.clone() }) }
+}
+
+fn App.grab(mut a: App, p: Pane, ratio: f32) {
+    let i = p.ix()
+    a.scrolls[i].at = ratio * a.max_scroll(p)
+    a.scrolls[i].jump += 1
+}
+
+/// Applies one message.
+pub fn App.on(mut a: App, move msg: Msg) {
+    match move msg {
+        .Poll => {}
+        .Tick => a.refresh()
+        .Resized { w, h, focused } => {
+            let back = focused && !a.focused
+            a.w = w
+            a.h = h
+            a.focused = focused
+            for p in [Pane.Commits, Pane.Side, Pane.Files, Pane.Diff, Pane.Pick] {
+                let max = a.max_scroll(p)
+                if a.scrolls[p.ix()].at > max { a.scrolls[p.ix()].at = max }
+            }
+            if back { a.refresh() }
+        }
+        .Select { row } => a.select(row)
+        .Open { row } => {
+            a.select(row)
+            let (from, to) = a.snap.marks_at(row)
+            for i in from..to {
+                let item = a.snap.marks[i].1
+                if a.snap.refs[item.to_u64()].kind is .Local { a.checkout(item); return }
+            }
+        }
+        .Work => a.select_line(0)
+        .Step { by } => if a.overlay is .Palette { a.on(.PaletteStep { by }) } else { a.step(by) }
+        .Edge { last } => {
+            let n = a.count(.Commits)
+            if n > 0 { a.select_line(if last { n - 1 } else { 0 }) }
+        }
+        .Head => a.go_head()
+        .Wheel { pane, dx, dy } => {
+            if pane is .Diff && dx != 0.0 { a.diff_x = std.num.clamp(a.diff_x + dx, 0.0, 4000.0) }
+            let i = pane.ix()
+            a.scrolls[i].at = std.num.clamp(a.scrolls[i].at + dy, 0.0, a.max_scroll(pane))
+        }
+        .Grab { pane, ratio } => a.grab(pane, ratio)
+        .Menu { row, item, x, y } => {
+            if row != NO_ROW { a.select(row) }
+            a.overlay = .Menu { row, item, x, y }
+        }
+        .Close => {
+            if !(a.overlay is .None) { a.overlay = .None }
+            else if a.diff_open { a.close_diff() }
+            else if a.searching() { a.search.set(""); a.find_hits() }
+        }
+        .Fold { kind } => {
+            let k = kind_ix(kind)
+            a.folded[k] = !a.folded[k]
+            a.build_side()
+            a.scroll_to(.Side, a.scrolls[1].at, false)
+        }
+        .Goto { item } => { a.overlay = .None; a.goto(item) }
+        .Checkout { item } => { a.overlay = .None; a.checkout(item) }
+        .Detach { row } => {
+            a.overlay = .None
+            if row.to_u64() < a.commit_count() { a.run(Op.detach(a.snap.history.sha(row.to_u64()).to_owned())) }
+        }
+        .File { ix } => if a.diff_open && a.file == ix { a.close_diff() } else { a.show_file(ix) }
+        .WorkFile { staged, ix } => {
+            if a.diff_open && a.file == ix && (a.target.side is .Staged) == staged { a.close_diff() } else { a.show_work_file(staged, ix, true) }
+        }
+        .NextFile { by } => a.next_file(by)
+        .CloseDiff => a.close_diff()
+        .Copy { text } => {
+            a.overlay = .None
+            a.say("Copied", .Good)
+            a.copy = move text
+        }
+        .Search { change } => {
+            let _ = a.search.apply_change(change)
+            a.find_hits()
+            // Land on the first match at or below the selection.
+            let at: u64 = 0
+            while at + 1 < a.hits.len() && a.row < WORK && a.hits[at] < a.row { at += 1 }
+            if !a.hits.is_empty() { a.go_hit(at) }
+        }
+        .FocusSearch => { a.overlay = .None; a.focus = "search" }
+        .ClearSearch => { a.search.set(""); a.find_hits() }
+        .Hit { by } => if !a.hits.is_empty() {
+            let n = a.hits.len().to_i64()
+            a.go_hit(((a.hit.to_i64() + by + n) % n).to_u64())
+        }
+        .Title { change } => { let _ = a.title.apply_change(change) }
+        .Body { change } => { let _ = a.body.apply_change(change) }
+        .Commit => a.commit()
+        .Stage { staged, ix } => {
+            if a.work_file(staged, ix) is .Some(f) {
+                let one: Vec<FileChange> = [f.clone()]
+                a.run(if staged { Op.unstage(one) } else { Op.stage(one) })
+            }
+        }
+        .StageAll { staged } => a.stage_all(staged)
+        .Fetch => a.run(Op.fetch())
+        .Pull => a.run(Op.pull())
+        .Push => a.push()
+        .Merge { item } => {
+            a.overlay = .None
+            a.merge(item)
+        }
+        .Pick { row } => {
+            a.overlay = .None
+            if a.single(row) is .Some((sha, parent)) { a.run(Op.pick(sha, parent)) }
+        }
+        .Revert { row } => {
+            a.overlay = .None
+            if a.single(row) is .Some((sha, parent)) { a.run(Op.revert(sha, parent)) }
+        }
+        .Stash => a.stash()
+        .Pop => a.pop()
+        .AskBranch { row } => a.ask_branch(row)
+        .Name { change } => { let _ = a.name.apply_change(change) }
+        .Create => if a.overlay is .Branch { row } {
+            let name = a.name.value.trim()
+            if branch_problem(name) == "" && row.to_u64() < a.commit_count() {
+                a.overlay = .None
+                a.run(Op.branch(name, a.snap.history.sha(row.to_u64()).to_owned()))
+            }
+        }
+        .Palette => {
+            if a.overlay is .Palette { a.overlay = .None; return }
+            a.overlay = .Palette
+            a.query.set("")
+            a.find_commands()
+            a.focus = "query"
+        }
+        .Query { change } => { let _ = a.query.apply_change(change); a.find_commands() }
+        .PaletteStep { by } => {
+            let n = a.commands.len().to_i64()
+            if n > 0 { a.command = ((a.command.to_i64() + by + n) % n).to_u64() }
+        }
+        .PaletteRun { ix } => if ix < a.commands.len() { a.run_command(a.commands[ix]) }
+        .Picker => a.show_picker()
+        .Path { change } => { let _ = a.path.apply_change(change) }
+        .Browse { dir } => a.browse(dir)
+        .OpenTyped => {
+            let dir = a.path.value.trim()
+            if dir != "" { a.open(dir) }
+        }
+        .OpenRepo { dir } => a.open(dir)
+        .ToastDone { id } => if a.toast is .Some(t) && t.id == id && !(t.mood is .Busy) { a.toast = .None }
+    }
+}

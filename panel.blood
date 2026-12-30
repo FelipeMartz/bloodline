@@ -1,0 +1,206 @@
+/// The right panel: a commit's details, or the uncommitted files and the commit form.
+namespace bloodline
+
+fn change_look(c: Change) -> (str, ui.Color) {
+    match c {
+        .Added => ("A", rgb(GREEN)), .Modified => ("M", rgb(AMBER)), .Deleted => ("D", rgb(RED)), .Renamed => ("R", rgb(BLUE))
+        .Untracked => ("U", rgb(GREEN)), .Conflict => ("!", rgb(RED)), .Other => ("•", rgb(MUTED))
+    }
+}
+
+fn panel(mut v: ui.View<Msg>, a: App) {
+    let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect("edge", ui.Box { style: edge, w: px(1.0), h: .Fill })
+    let st = pane_style(mut v, rgb(PANEL))
+    v.col("panel", ui.Box { style: st, w: px(a.panel_w()), h: .Fill }) { mut v =>
+        if a.row == WORK { work_panel(mut v, a) } else if a.row != NO_ROW { commit_panel(mut v, a) }
+    }
+}
+
+fn commit_panel(mut v: ui.View<Msg>, a: App) {
+    let h = a.snap.history
+    let ix = a.row.to_u64()
+    let r = h.rows[ix]
+    let color = lane_color(r.color)
+    let ready = a.detail.sha == a.sha
+    v.stack("who", ui.Box { w: .Fill, h: px(PANEL_HEAD_H) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0, 18.0, 38.0, 38.0), fill: rgb(PANEL).mix_srgb(color, 0.28), radius: 19.0, border_w: 2.0, border_color: color })
+        let name = h.author(ix).to_owned()
+        ink(mut v, initials(name), 18.0, 18.0, 38.0, 38.0, ui.Font { align: .Center, ..bold(13.0) }, rgb(TEXT))
+        let shown = fit(mut v, name, a.panel_w() - 88.0, bold(14.0))
+        ink(mut v, shown, 68.0, 17.0, a.panel_w() - 80.0, 20.0, bold(14.0), rgb(TEXT))
+        let after = 68.0 + v.measure_text(shown, bold(14.0)) + 8.0
+        let room = a.panel_w() - 16.0 - after
+        if room > 40.0 {
+            let mail = fit(mut v, h.email(ix).to_owned(), room, sans(12.0))
+            ink(mut v, mail, after, 17.5, room + 4.0, 20.0, sans(12.0), rgb(FAINT))
+        }
+        ink(mut v, full_date(r.time, a.zone), 68.0, 38.0, a.panel_w() - 80.0, 18.0, sans(12.0), rgb(MUTED))
+    }
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 14.0, top: 0.0, bottom: 0.0, specified: true } })
+    v.scroll("message", ui.Box { style: pad, w: .Fill, h: px(a.message_h()), gap: 10.0 }) { mut v =>
+        let title = v.style(ui.Style { font: bold(14.5), color: .Some(rgb(TEXT)) })
+        v.text_box("subject", h.subject(ix).to_owned(), .Fill, .Hug, title)
+        let body = if ready { body_after_subject(a.detail.body) } else { "" }
+        if body != "" {
+            let st = v.style(ui.Style { font: sans(12.5), color: .Some(rgb(MUTED)) })
+            v.text_box("body", body, .Fill, .Hug, st)
+        }
+    }
+    v.stack("meta", ui.Box { w: .Fill, h: px(PANEL_META_H) }) { mut v =>
+        let n = a.detail.files.len()
+        if ready {
+            let adds: u64 = 0
+            let dels: u64 = 0
+            for f in a.detail.files { adds += f.adds.to_u64(); dels += f.dels.to_u64() }
+            let label = if n == 0 { "No file changes" } else { plural(n, "file changed", "files changed") }
+            ink(mut v, label, 18.0, 44.0, 200.0, 22.0, medium(12.0), rgb(MUTED))
+            stat(mut v, adds, dels, a.panel_w() - 18.0, 44.0, 22.0)
+        }
+        fill(mut v, 0.0, PANEL_META_H - 1.0, a.panel_w(), 1.0, 0.0, rgb(LINE))
+        let row = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 12.0, top: 10.0, bottom: 0.0, specified: true } })
+        v.row("chips", ui.Box { style: row, w: .Fill, h: px(36.0), gap: 6.0 }) { mut v =>
+            chip(mut v, "sha", "Copy the full SHA", I_COPY, a.sha[0..std.num.min(a.sha.len, 10)].clone(), .Copy { text: a.sha.clone() })
+            for p in r.par0.to_u64()..std.num.min(r.par1.to_u64(), r.par0.to_u64() + 2) {
+                let to = h.parents[p]
+                if to == NO_ROW { continue }
+                chip(mut v, "p${p}", "Go to the parent commit", I_DOWN, h.sha(to.to_u64())[0..7].clone(), .Select { row: to })
+            }
+        }
+    }
+    if !ready { return }
+    rows(mut v, "files", a, .Files, NO_TICKS) { mut v, i =>
+        let f = a.detail.files[i]
+        file_line(mut v, a, i, f, a.file == i.to_u32() && a.diff_open, true)
+        v.on_click(.File { ix: i.to_u32() })
+    }
+}
+
+fn stat_w(mut v: ui.View<Msg>, adds: u64, dels: u64) -> f32 {
+    let w: f32 = 0.0
+    if dels > 0 { w += v.measure_text("−${commas(dels)}", medium(11.5)) + 7.0 }
+    if adds > 0 { w += v.measure_text("+${commas(adds)}", medium(11.5)) }
+    w
+}
+
+/// `+12 −3`, right-aligned to `right`.
+fn stat(mut v: ui.View<Msg>, adds: u64, dels: u64, right: f32, y: f32, h: f32) {
+    let at = right
+    let f = medium(11.5)
+    if dels > 0 {
+        let s = "−${commas(dels)}"
+        at -= v.measure_text(s, f)
+        ink(mut v, s, at, y, 80.0, h, f, rgb(RED))
+        at -= 7.0
+    }
+    if adds > 0 {
+        let s = "+${commas(adds)}"
+        at -= v.measure_text(s, f)
+        ink(mut v, s, at, y, 80.0, h, f, rgb(GREEN))
+    }
+}
+
+fn chip(mut v: ui.View<Msg>, key: str, label: str, glyph: str, text: str, move msg: Msg) {
+    let w = v.measure_text(text, mono(11.5)) + 34.0
+    tap(mut v, key, label, w, 24.0, rgb(RAISED), rgb(LINE), 6.0, move msg) { mut v =>
+        ink(mut v, glyph, 7.0, 0.0, 14.0, 24.0, icon(9.5), rgb(FAINT))
+        ink(mut v, text, 25.0, 0.0, w, 24.0, mono(11.5), rgb(MUTED))
+    }
+}
+
+/// One changed file: its name first, then the folder it is in.
+fn file_line(mut v: ui.View<Msg>, a: App, i: u64, f: FileChange, picked: bool, counts: bool) {
+    let st = v.style(ui.Style { bg: .Some(if picked { rgb(RAISED) } else { rgb(PANEL) }), hover_bg: .Some(rgb(HOVER)) })
+    let w = a.panel_w() - BAR_W
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(FILE_ROW_H), align: .Center }) { mut v =>
+        if picked { fill(mut v, 0.0, 0.0, 3.0, FILE_ROW_H, 0.0, rgb(ACCENT)) }
+        let (letter, color) = change_look(f.change)
+        fill(mut v, 18.0, 6.0, 16.0, 16.0, 4.0, tint(PANEL, color, 0.2))
+        ink(mut v, letter, 18.0, 6.0, 16.0, 16.0, ui.Font { align: .Center, ..bold(10.0) }, color)
+        let slash = f.path.len
+        while slash > 0 && f.path.byte(slash - 1) != '/' { slash -= 1 }
+        let room = w - 44.0 - (if counts { 92.0 } else { 40.0 })
+        let name = fit(mut v, f.path[slash..].clone(), room, sans(12.5))
+        let nw = v.measure_text(name, sans(12.5))
+        ink(mut v, name, 44.0, 0.0, room + 4.0, FILE_ROW_H, sans(12.5), rgb(TEXT))
+        if slash > 0 && room - nw > 40.0 {
+            let dir = fit(mut v, f.path[0..slash - 1].clone(), room - nw - 10.0, sans(11.5))
+            ink(mut v, dir, 44.0 + nw + 8.0, 0.0, room - nw, FILE_ROW_H, sans(11.5), rgb(FAINT))
+        }
+        if counts {
+            if f.binary { ink(mut v, "binary", 0.0, 0.0, w - 8.0, FILE_ROW_H, ui.Font { align: .Right, ..sans(11.0) }, rgb(FAINT)) }
+            else { stat(mut v, f.adds.to_u64(), f.dels.to_u64(), w - 8.0, 0.0, FILE_ROW_H) }
+        }
+    }
+}
+
+fn work_panel(mut v: ui.View<Msg>, a: App) {
+    v.stack("title", ui.Box { w: .Fill, h: px(WORK_HEAD_H) }) { mut v =>
+        ink(mut v, "Uncommitted changes", 18.0, 0.0, 240.0, WORK_HEAD_H, bold(14.5), rgb(TEXT))
+        let on = fit(mut v, a.branch_name(), 130.0, sans(12.0))
+        ink(mut v, on, 0.0, 0.0, a.panel_w() - 18.0, WORK_HEAD_H, ui.Font { align: .Right, ..sans(12.0) }, rgb(FAINT))
+    }
+    rows(mut v, "files", a, .Files, NO_TICKS) { mut v, i =>
+        match a.work_row(i) {
+            .Head { staged } => work_heading(mut v, a, i, staged)
+            .None { staged } => {
+                v.row_ix(i, ui.Box { w: .Fill, h: px(FILE_ROW_H) }) { mut v =>
+                    ink(mut v, if staged { "Stage files to include them in the commit" } else { "Everything is staged" }, 18.0, 0.0, 300.0, FILE_ROW_H, sans(12.0), rgb(FAINT))
+                }
+            }
+            .File { staged, ix } => work_file_line(mut v, a, i, staged, ix)
+        }
+    }
+    commit_form(mut v, a)
+}
+
+fn work_heading(mut v: ui.View<Msg>, a: App, i: u64, staged: bool) {
+    let n = if staged { a.status.staged.len() } else { a.status.unstaged.len() }
+    let st = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 8.0, top: 0.0, bottom: 0.0, specified: true } })
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(FILE_ROW_H), align: .Center }) { mut v =>
+        ink(mut v, if staged { "STAGED" } else { "UNSTAGED" }, 18.0, 0.0, 100.0, FILE_ROW_H, bold(10.5), rgb(MUTED))
+        ink(mut v, "${n}", 92.0, 0.0, 60.0, FILE_ROW_H, sans(11.0), rgb(FAINT))
+        v.space()
+        if n > 0 {
+            let label = if staged { "Unstage all" } else { "Stage all" }
+            let w = v.measure_text(label, medium(11.5)) + 20.0
+            tap(mut v, "all", label, w, 22.0, ui.Color.clear(), rgb(LINE), 6.0, .StageAll { staged }) { mut v =>
+                ink(mut v, label, 0.0, 0.0, w, 22.0, ui.Font { align: .Center, ..medium(11.5) }, rgb(if staged { MUTED } else { GREEN }))
+            }
+        }
+    }
+}
+
+fn work_file_line(mut v: ui.View<Msg>, a: App, i: u64, staged: bool, ix: u32) {
+    let k = ix.to_u64()
+    let f = if staged { a.status.staged[k].clone() } else { a.status.unstaged[k].clone() }
+    let picked = a.diff_open && a.file == ix && (a.target.side is .Staged) == staged
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(FILE_ROW_H), align: .Center }) { mut v =>
+        v.stack("file", ui.Box { w: .Fill, h: .Fill }) { mut v => file_line(mut v, a, 0, f, picked, false) }
+        v.on_click(.WorkFile { staged, ix })
+        icon_tap(mut v, "move", if staged { "Unstage this file" } else { "Stage this file" }, if staged { I_MINUS } else { I_PLUS }, 24.0, .Stage { staged, ix })
+        v.spacer("gap", px(8.0), .Fill)
+    }
+}
+
+fn commit_form(mut v: ui.View<Msg>, a: App) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 12.0) })
+    v.col("form", ui.Box { style: st, w: .Fill, h: px(FORM_H), gap: 8.0 }) { mut v =>
+        fill(mut v, 0.0, 0.0, a.panel_w(), 1.0, 0.0, rgb(LINE))
+        let spec = ui.FieldSpec { h: px(32.0), font: .Some(sans(13.0)), style: field_style(mut v, BG, a.title.value == "") }
+        v.text_field("summary", "Summary", a.title, spec) { move change => .Title { change } }
+        v.on_key(.Enter, ui.Mods {}, .Commit)
+        let more = ui.FieldSpec { h: px(32.0), font: .Some(sans(13.0)), style: field_style(mut v, BG, a.body.value == "") }
+        v.text_field("description", "Description (optional)", a.body, more) { move change => .Body { change } }
+        v.on_key(.Enter, ui.Mods {}, .Commit)
+        let problem = a.commit_problem()
+        let ready = problem == "" && !a.committing
+        let label = if a.committing { "Committing…" } else if problem != "" { problem } else { "Commit ${plural(a.status.staged.len(), "file", "files")} to ${a.branch_name()}" }
+        let w = a.panel_w() - 28.0
+        let text = fit(mut v, label, w - 20.0, bold(13.0))
+        tap(mut v, "go", "Commit", w, 34.0, if ready { rgb(ACCENT) } else { rgb(RAISED) }, if ready { rgb(0xFF6882) } else { rgb(RAISED) }, 8.0, .Commit) { mut v =>
+            ink(mut v, text, 0.0, 0.0, w, 34.0, ui.Font { align: .Center, ..bold(13.0) }, rgb(if ready { 0xFFFFFF } else { FAINT }))
+        }
+    }
+}

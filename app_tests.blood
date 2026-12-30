@@ -1,0 +1,289 @@
+/// The app's logic without a window, then the window's drawing without a screen.
+namespace bloodline
+
+/// `n` commits in a straight line, newest first, named `a…0`, `a…1` and so on.
+fn sample(n: u64) -> Snapshot {
+    let text = ""
+    for i in 0..n {
+        text.push(name_of(i))
+        text.push("\x1f")
+        if i + 1 < n { text.push(name_of(i + 1)) }
+        text.push("\x1f${1_700_000_000 - i * 60}\x1f${if i % 3 == 0 { "Ana Souza" } else { "Leo Park" }}\x1fx@example.com\x1fChange number ${i}\0")
+    }
+    let refs = "refs/heads/main\x1f${name_of(0)}\x1f\x1f*\x1forigin/main\x1fahead 2\nrefs/heads/topic/deep\x1f${name_of(n / 2)}\x1f\x1f \x1f\x1f\nrefs/remotes/origin/main\x1f${name_of(2)}\x1f\x1f \x1f\x1f\nrefs/tags/v1\x1f${name_of(n - 1)}\x1f\x1f \x1f\x1f\n"
+    let s = Snapshot { root: "C:/work/demo", history: parse_history(move text), refs: parse_refs(refs), ms: 5 }
+    s.place()
+    s
+}
+
+fn name_of(i: u64) -> str {
+    let s = "${i + 1}"
+    while s.len < 40 { s = "a${s}" }
+    // Vary the start: names are looked up by their first characters.
+    let hex = "0123456789abcdef"
+    let out = ""
+    let x = i * 2_654_435_761 % 4_294_967_296
+    for _ in 0..8u64 {
+        out.push(hex[x % 16..x % 16 + 1])
+        x = x / 16
+    }
+    out.push(s[8..])
+    out
+}
+
+fn opened(n: u64) -> App {
+    let a = App { now: 1_700_000_000 }
+    a.open("C:/work/demo")
+    a.receive(.Loaded { ticket: a.ticket, snap: sample(n) })
+    a
+}
+
+fn change(path: str, c: Change) -> FileChange { FileChange { path: path.clone(), change: c } }
+
+fn typed(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+test "opening a repository selects the checked-out commit and asks for its files" {
+    let a = opened(50)
+    assert a.row == 0 && !a.loading && a.remember
+    let files: u64 = 0
+    for q in a.outbox { if q is .Files { sha, parent, .. } && sha == name_of(0) && parent == name_of(1) { files += 1 } }
+    assert files == 1
+    assert a.branch_name() == "main"
+    assert repo_name("C:\\work\\demo\\") == "demo" && repo_name("C:/work/demo") == "demo"
+}
+
+test "answers from a repository that was closed are dropped" {
+    let a = opened(5)
+    let old = a.ticket
+    a.open("C:/work/other")
+    a.receive(.Loaded { ticket: old, snap: sample(9) })
+    assert a.commit_count() == 0 && a.loading
+    a.receive(.Failed { ticket: old, text: "late" })
+    assert a.error == ""
+}
+
+test "the selection follows its commit when newer ones arrive" {
+    let a = opened(50)
+    a.on(.Select { row: 7 })
+    let sha = a.sha.clone()
+    let next = sample(50)
+    // The same history with one commit fewer on top.
+    let text = next.history.text[next.history.rows[1].sha.to_u64()..].clone()
+    let shorter = Snapshot { root: "C:/work/demo", history: parse_history(move text) }
+    a.receive(.Loaded { ticket: a.ticket, snap: move shorter })
+    assert a.row == 6 && a.sha == sha
+}
+
+test "moving through the list stays inside it and keeps the row in view" {
+    let a = opened(500)
+    a.on(.Step { by: -1 })
+    assert a.row == 0
+    a.on(.Step { by: 1 })
+    assert a.row == 1
+    a.on(.Edge { last: true })
+    assert a.row == 499
+    let top = a.scroll(.Commits).at
+    assert top == a.max_scroll(.Commits)
+    a.on(.Step { by: 400 })
+    assert a.row == 499
+    a.on(.Edge { last: false })
+    assert a.row == 0 && a.scroll(.Commits).at == 0.0
+    a.on(.Wheel { pane: .Commits, dx: 0.0, dy: -500.0 })
+    assert a.scroll(.Commits).at == 0.0
+    a.on(.Wheel { pane: .Commits, dx: 0.0, dy: 1.0e9 })
+    assert a.scroll(.Commits).at == a.max_scroll(.Commits)
+}
+
+test "search finds messages, authors and commit names, and steps around the matches" {
+    let h = sample(300).history
+    assert search(h, "NUMBER 29").len() == 11
+    assert search(h, "ana souza").len() == 100
+    assert search(h, name_of(123)[0..10]).len() == 1
+    assert search(h, "   ").is_empty() && search(h, "nothing like this").is_empty()
+    let a = opened(300)
+    a.search = typed("number 29")
+    a.find_hits()
+    a.on(.Hit { by: 1 })
+    assert a.row == 290
+    a.on(.Hit { by: -1 })
+    assert a.row == 29
+    a.on(.Hit { by: -1 })
+    assert a.row == 299
+    assert a.is_hit(29) && !a.is_hit(30)
+    a.on(.Close)
+    assert !a.searching() && a.hits.is_empty()
+}
+
+test "uncommitted files are listed under two headings" {
+    let a = opened(5)
+    a.receive(.Status { ticket: a.ticket, status: Status { branch: "main", head: name_of(0), unstaged: [change("a", .Modified), change("b", .Untracked)], staged: [change("c", .Added)] } })
+    assert a.dirty() && a.lead() == 1
+    a.on(.Work)
+    assert a.row == WORK && a.work_count() == 5
+    assert a.work_row(0) == WorkRow.Head { staged: false } && a.work_row(2) == WorkRow.File { staged: false, ix: 1 }
+    assert a.work_row(3) == WorkRow.Head { staged: true } && a.work_row(4) == WorkRow.File { staged: true, ix: 0 }
+    a.on(.WorkFile { staged: false, ix: 1 })
+    assert a.diff_open && a.target.side is .Untracked
+    // Staged elsewhere, the open file is gone from its list and its comparison closes.
+    a.receive(.Status { ticket: a.ticket, status: Status { branch: "main", head: name_of(0), staged: [change("b", .Added)] } })
+    assert !a.diff_open && a.work_row(1) == WorkRow.None { staged: false }
+    // With nothing left to commit, the selection returns to the checked-out commit.
+    a.receive(.Status { ticket: a.ticket, status: Status { branch: "main", head: name_of(0) } })
+    assert a.row == 0 && a.lead() == 0
+}
+
+test "a commit needs a staged file and a summary, and runs once" {
+    let a = opened(5)
+    a.on(.Commit)
+    assert a.running == 0 && a.commit_problem() == "Stage a file first"
+    a.receive(.Status { ticket: a.ticket, status: Status { branch: "main", head: name_of(0), staged: [change("c", .Added)] } })
+    a.on(.Commit)
+    assert a.running == 0 && a.commit_problem() == "Write a summary"
+    a.title = typed("Add c")
+    a.body = typed("Why it matters")
+    a.on(.Commit)
+    a.on(.Commit)
+    assert a.running == 1 && a.committing
+    let message = ""
+    for q in a.outbox { if q is .Run { op, .. } { message = op.args[2].clone() } }
+    assert message == "Add c\n\nWhy it matters"
+    // A failed commit keeps the words that were typed.
+    a.receive(.Ran { ticket: a.ticket, ok: false, text: "hook said no", op: "Committing" })
+    assert a.title.value == "Add c" && !a.committing && a.running == 0
+    a.on(.Commit)
+    a.receive(.Ran { ticket: a.ticket, ok: true, text: "Committed", op: "Committing" })
+    assert a.title.value == "" && a.body.value == ""
+}
+
+test "pushing publishes a new branch and never forces" {
+    let a = opened(20)
+    a.on(.Push)
+    let pushed: Vec<str> = []
+    for q in a.outbox { if q is .Run { op, .. } { pushed = op.args.clone() } }
+    assert pushed == ["push"]
+    for i in 0..a.snap.refs.len() { if a.snap.refs[i].head { a.snap.refs[i].upstream = "" } }
+    a.on(.Push)
+    for q in a.outbox { if q is .Run { op, .. } { pushed = op.args.clone() } }
+    assert pushed == ["push", "--set-upstream", "origin", "HEAD"]
+}
+
+test "checking out a remote branch uses the local one when it exists" {
+    let a = opened(20)
+    let last: Vec<str> = []
+    for i in 0..a.snap.refs.len() { if a.snap.refs[i].name == "origin/main" { a.on(.Checkout { item: i.to_u32() }) } }
+    for q in a.outbox { if q is .Run { op, .. } { last = op.args.clone() } }
+    assert last == ["switch", "--no-guess", "main"]
+}
+
+test "only a commit with one loaded parent can be picked or reverted" {
+    let a = opened(20)
+    assert a.single(3) == .Some((name_of(3), name_of(4)))
+    assert a.single(19) is .None && a.single(NO_ROW) is .None && a.single(WORK) is .None
+    a.on(.Stash)
+    a.on(.Pop)
+    a.on(.Revert { row: 19 })
+    assert a.running == 0
+    a.on(.Revert { row: 3 })
+    assert a.running == 1
+}
+
+test "the selection goes to the result of a command that moved the branch" {
+    let a = opened(20)
+    a.on(.Select { row: 9 })
+    a.on(.Revert { row: 9 })
+    // A reload while the command runs shows the old history.
+    a.receive(.Loaded { ticket: a.ticket, snap: sample(20) })
+    assert a.row == 9 && a.follow
+    a.receive(.Ran { ticket: a.ticket, ok: true, text: "Reverted", op: "Reverting" })
+    a.receive(.Loaded { ticket: a.ticket, snap: sample(20) })
+    assert a.row == 0 && !a.follow
+    a.on(.Select { row: 9 })
+    a.on(.Pull)
+    a.receive(.Ran { ticket: a.ticket, ok: true, text: NOTHING_NEW.clone(), op: "Pulling" })
+    a.receive(.Loaded { ticket: a.ticket, snap: sample(20) })
+    assert a.row == 9
+}
+
+test "the palette ranks the closest names first" {
+    let a = opened(50)
+    a.query = typed("deep")
+    a.find_commands()
+    assert a.commands[0] is .Ref(i) && a.snap.refs[i.to_u64()].name == "topic/deep"
+    a.on(.PaletteRun { ix: 0 })
+    assert a.row == 25 && a.overlay is .None
+    assert score("Open another repository", "pas") == 0 && score("feature/passes", "pas") > 0
+    assert score("Fetch all remotes", "far") > 0 && score("main", "mainx") == 0
+}
+
+test "messages lose the line breaks of an editor and keep the ones that mean something" {
+    let wide = "After moving pushed work onto a newer upstream without changing it,"
+    assert reflow("${wide}\nGit says so.") == "${wide} Git says so."
+    assert reflow("Short line.\nAnother one.") == "Short line.\nAnother one."
+    for keep in ["- a list item", "    code", "> a quote", "Fixes: #12", "2. second", "* star"] { assert reflow("${wide}\n${keep}") == "${wide}\n${keep}" }
+    assert reflow("    ${wide}\nnext") == "    ${wide}\nnext" && reflow("") == ""
+    assert body_after_subject("Subject\n\n${wide}\nword\n\nEnd") == "${wide} word\n\nEnd"
+}
+
+test "dates and numbers read naturally" {
+    let now: i64 = 1_700_000_000
+    assert ago(now - 5, now, 0) == "just now" && ago(now - 600, now, 0) == "10 min ago"
+    assert ago(now - 3_700, now, 0) == "1 hour ago" && ago(now - 90_000, now, 0) == "yesterday"
+    assert ago(now - 400_000, now, 0) == "4 days ago" && ago(now - 2_000_000, now, 0) == "Oct 22"
+    assert ago(0, now, 0) == "Jan 1, 1970" && full_date(1_709_564_820, 0) == "Mar 4, 2024 at 15:07"
+    assert ago(now + 99_999, now, 0) == "Nov 16"
+    assert commas(0) == "0" && commas(999) == "999" && commas(1_000) == "1,000" && commas(86_839) == "86,839" && commas(1_234_567) == "1,234,567"
+    assert initials("Maya Chen") == "MC" && initials("ñandú") == "Ñ" && initials("") == "?" && initials("Ana Maria Souza") == "AM"
+}
+
+test "only the part of a line that changed is marked" {
+    let d = parse_diff("f", "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-let speed = 100;\n-same\n+let speed = 250;\n+other thing\n")
+    let marked = ""
+    for i in 0..d.lines.len() {
+        if changed_span(d, i) is .Some((from, to)) { marked.push("[${d.text[d.lines[i].from.to_u64()..d.lines[i].to.to_u64()][from..to]}]") }
+    }
+    assert marked == "[10][25]"
+}
+
+/// Lays `a` out at `w` by `h` with no screen and answers how many boxes it took.
+fn drawn(a: App, w: f32, h: f32) -> u64 needs { ui.WindowHost } {
+    let s = App { ..a.clone() }
+    s.on(.Resized { w, h, focused: true })
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    let sh = ui.FakeShell {}
+    scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+    scene.node_count()
+}
+
+test "every screen draws at every size, and a long history costs no more than a short one" {
+    let sizes: [(f32, f32); 4] = [(1360.0, 860.0), (640.0, 420.0), (900.0, 500.0), (2560.0, 1400.0)]
+    provide { ui.WindowHost } {
+        let empty = App {}
+        let small = opened(60)
+        let big = opened(20_000)
+        big.on(.Edge { last: true })
+        let work = opened(5)
+        work.receive(.Status { ticket: work.ticket, status: Status { branch: "main", head: name_of(0), unstaged: [change("a/b/c.rs", .Modified)], staged: [change("c", .Added)] } })
+        work.on(.Work)
+        work.on(.WorkFile { staged: false, ix: 0 })
+        work.receive(.Diff { ticket: work.ticket, diff: parse_diff("a/b/c.rs", "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-let s = \"añb\"; // was\n+\tlet s = 'x'; # now\n \n") })
+        for (w, h) in sizes {
+            assert drawn(empty, w, h) > 3
+            assert drawn(small, w, h) > 3
+            assert drawn(big, w, h) > 3
+            assert drawn(work, w, h) > 3
+            for o in [Overlay.Palette, Overlay.Picker, Overlay.Branch { row: 3 }, Overlay.Menu { row: 0, item: NO_ITEM, x: w, y: h }, Overlay.Menu { row: NO_ROW, item: 0, x: 0.0, y: 0.0 }] {
+                small.overlay = o
+                small.find_commands()
+                assert drawn(small, w, h) > 3
+            }
+            small.overlay = .None
+        }
+        let few = drawn(small, 1360.0, 860.0)
+        let many = drawn(big, 1360.0, 860.0)
+        assert many < few * 2
+    }
+}

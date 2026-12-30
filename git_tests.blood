@@ -1,0 +1,277 @@
+/// Runs real Git commands in repositories made for the test under the temporary folder.
+namespace bloodline
+
+/// A new, empty repository that no user setting reaches.
+fn scratch(name: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "bloodline-${name}-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    assert run(git(dir, ["init", "--quiet", "--initial-branch=main"])).ok
+    for (k, v) in [("user.name", "Test Person"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("core.hooksPath", "none")] {
+        assert run(git(dir, ["config", k.clone(), v.clone()])).ok
+    }
+    dir
+}
+
+fn put(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(dir, path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? dir.clone())?
+    std.sys.write_text(full, text)?
+}
+
+fn does(dir: str, op: Op) -> bool needs { std.sys.Process } {
+    perform(dir, op).0
+}
+
+fn state(dir: str) -> Status needs { std.sys.Process } {
+    match status_of(dir) { .Ok(s) => s, .Err(_) => Status {} }
+}
+
+test "stage, unstage and commit files with awkward names" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("names")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        let names: [str; 4] = ["a b.txt", "-dash.txt", "sub/ñandú.txt", "[x].txt"]
+        for n in names { put(dir, n, "one\n")? }
+        put(dir, "x.txt", "must stay out\n")?
+        let s = state(dir)
+        assert s.unstaged.len() == 5 && s.staged.is_empty()
+        assert s.head == "(initial)"
+        // `[x].txt` is a name here, not a pattern that would also match `x.txt`.
+        let picked: Vec<FileChange> = []
+        for f in s.unstaged { if f.path != "x.txt" { picked.push(f.clone()) } }
+        assert picked.len() == 4
+        assert does(dir, Op.stage(picked))
+        let s2 = state(dir)
+        assert s2.staged.len() == 4 && s2.unstaged.len() == 1
+        // Unstaging works before the first commit, and leaves the files alone.
+        assert does(dir, Op.unstage([picked[0].clone()]))
+        let s3 = state(dir)
+        assert s3.staged.len() == 3 && s3.unstaged.len() == 2
+        assert std.sys.Fs.read_text(std.path.join(dir, picked[0].path))? == "one\n"
+        assert does(dir, Op.stage([picked[0].clone()]))
+        assert does(dir, Op.commit("-m looks like a flag\n\nBody with \"quotes\" and ñ"))
+        let s4 = state(dir)
+        assert s4.staged.is_empty() && s4.unstaged.len() == 1 && s4.branch == "main"
+        let d = detail_of(dir, s4.head, "")
+        assert d.body == "-m looks like a flag\n\nBody with \"quotes\" and ñ"
+        assert d.files.len() == 4
+        for f in d.files { assert f.change is .Added && f.adds == 1 }
+    }
+}
+
+test "every kind of comparison shows the right lines" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("diff")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        put(dir, "f.txt", "1\n2\n3\n4\n5\n6\n7\n8\n")?
+        assert does(dir, Op.stage(state(dir).unstaged))
+        assert does(dir, Op.commit("first"))
+        let first = state(dir).head
+        let whole = diff_of(dir, Target { path: "f.txt", side: .Commit { sha: first.clone(), parent: "" } })
+        assert whole.adds == 8 && whole.dels == 0
+        assert run(git(dir, ["mv", "f.txt", "g.txt"])).ok
+        put(dir, "g.txt", "1\n2\nthree\n4\n5\n6\n7\n8\n")?
+        assert does(dir, Op.stage(state(dir).unstaged))
+        let s = state(dir)
+        assert s.staged.len() == 1 && s.staged[0].change is .Renamed && s.staged[0].old_path == "f.txt"
+        let staged = diff_of(dir, Target { path: "g.txt", old_path: "f.txt", side: .Staged })
+        assert staged.adds == 1 && staged.dels == 1
+        assert does(dir, Op.commit("rename"))
+        let second = state(dir).head
+        let d = detail_of(dir, second, first)
+        assert d.files.len() == 1 && d.files[0].change is .Renamed && d.files[0].adds == 1 && d.files[0].dels == 1
+        let moved = diff_of(dir, Target { path: "g.txt", old_path: "f.txt", side: .Commit { sha: second.clone(), parent: first.clone() } })
+        assert moved.adds == 1 && moved.dels == 1
+        put(dir, "g.txt", "1\n2\nthree\n4\n5\n6\n7\n8\n9\n")?
+        put(dir, "new.txt", "hello\n")?
+        assert diff_of(dir, Target { path: "g.txt", side: .Unstaged }).adds == 1
+        let fresh = diff_of(dir, Target { path: "new.txt", side: .Untracked })
+        assert fresh.adds == 1 && !fresh.binary
+    }
+}
+
+test "branches are created, switched and followed, and a dirty file is never overwritten" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("branch")?
+        let hub = "${dir}-hub"
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        defer { try { std.sys.Fs.remove_tree(hub)? } catch { std.sys.IoError { .. } => {} } }
+        put(dir, "f.txt", "one\n")?
+        assert does(dir, Op.stage(state(dir).unstaged)) && does(dir, Op.commit("first"))
+        let first = state(dir).head
+        assert does(dir, Op.branch("topic/a", first))
+        assert state(dir).branch == "topic/a"
+        put(dir, "f.txt", "two\n")?
+        assert does(dir, Op.stage(state(dir).unstaged)) && does(dir, Op.commit("second"))
+        let second = state(dir).head
+        put(dir, "f.txt", "mine\n")?
+        // Git refuses, and the unsaved work stays.
+        assert !does(dir, Op.switch_to("main"))
+        assert std.sys.Fs.read_text(std.path.join(dir, "f.txt"))? == "mine\n"
+        put(dir, "f.txt", "two\n")?
+        assert does(dir, Op.switch_to("main")) && state(dir).head == first
+        assert does(dir, Op.detach(second)) && state(dir).detached
+        assert does(dir, Op.switch_to("main"))
+
+        // A remote: publish, fetch, follow, and pull only forward.
+        assert run(git(dir, ["init", "--quiet", "--bare", hub.clone()])).ok
+        assert run(git(dir, ["remote", "add", "origin", hub.clone()])).ok
+        assert does(dir, Op.push("origin"))
+        assert run(git(dir, ["push", "--quiet", "origin", "topic/a:refs/heads/topic/b"])).ok
+        assert does(dir, Op.fetch())
+        assert does(dir, Op.track("origin/topic/b", "topic/b"))
+        assert state(dir).branch == "topic/b" && state(dir).head == second
+        assert does(dir, Op.pull())
+        let refs = parse_refs(run(refs_cmd(dir)).out)
+        let found: u64 = 0
+        for r in refs { if r.name == "topic/b" && r.kind is .Local && r.head && r.upstream == "origin/topic/b" { found += 1 } }
+        assert found == 1
+    }
+}
+
+test "branch names Git would refuse are caught before running it" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("check")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        let wrong = ""
+        for n in ["main", "feature/x", "a.b", "v1.0-rc", "ñ", "", "-x", "a b", "a..b", "a.lock", "/a", "a/", "a//b", "a.", ".a", "a/.b", "a@{b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b"] {
+            let git_ok = n != "" && run(git(dir, ["check-ref-format", "--branch", n.clone()])).ok
+            if (branch_problem(n) == "") != git_ok { wrong.push("[${n}]") }
+        }
+        assert wrong == ""
+    }
+}
+
+/// Waits for the next answer `want` accepts.
+fn wait_for(w: Workers, want: |Answer| -> bool) -> Answer {
+    loop {
+        match w.answers.recv_timeout(20_000_000_000) {
+            .Ok(a) => if want(a) { return a }
+            .Err(_) => return .Failed { ticket: 0, text: "nothing came" }
+        }
+    }
+}
+
+/// Commits `text` as the whole of `path`, and answers the new commit's name.
+fn save(dir: str, path: str, text: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    put(dir, path, text)?
+    let s = state(dir)
+    assert does(dir, Op.stage(s.unstaged))
+    assert does(dir, Op.commit("${path}: ${text.trim()}"))
+    state(dir).head.clone()
+}
+
+fn branch_at(name: str, sha: str) -> Ref { Ref { kind: .Local, name: name.clone(), full: "refs/heads/${name}", sha: sha.clone() } }
+
+test "merges, cherry-picks and reverts run only when they wouldn't conflict" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("join")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        let first = save(dir, "a.txt", "one\n")?
+        assert does(dir, Op.branch("side", first))
+        let extra = save(dir, "new.txt", "extra\n")?
+        let clash = save(dir, "a.txt", "side\n")?
+        assert does(dir, Op.switch_to("main"))
+        let mine = save(dir, "a.txt", "main\n")?
+
+        // The conflict is reported by name, and nothing moves.
+        let (ok, why) = perform(dir, Op.merge(branch_at("side", clash)))
+        assert !ok && why.contains("1 file would conflict (a.txt)")
+        let (ok2, why2) = perform(dir, Op.pick(clash, extra))
+        assert !ok2 && why2.contains("a.txt")
+        let s = state(dir)
+        assert s.head == mine && s.staged.is_empty() && s.unstaged.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(dir, ".git/MERGE_HEAD"))? && !std.sys.Fs.exists(std.path.join(dir, ".git/CHERRY_PICK_HEAD"))?
+        assert std.sys.Fs.read_text(std.path.join(dir, "a.txt"))? == "main\n"
+
+        // A commit that fits is repeated once.
+        assert does(dir, Op.pick(extra, first))
+        let picked = state(dir).head.clone()
+        assert picked != mine && std.sys.Fs.exists(std.path.join(dir, "new.txt"))?
+        assert perform(dir, Op.pick(extra, first)).1 == "Those changes are already here."
+        assert state(dir).head == picked
+
+        // Reverting adds a commit; the old one stays.
+        assert does(dir, Op.revert(picked, mine))
+        assert !std.sys.Fs.exists(std.path.join(dir, "new.txt"))?
+        assert run(git(dir, ["rev-parse", "HEAD~1"])).out.trim() == picked
+
+        // Uncommitted work is never mixed in.
+        assert does(dir, Op.branch("clean", first))
+        let other = save(dir, "b.txt", "b\n")?
+        assert does(dir, Op.switch_to("main"))
+        put(dir, "a.txt", "unsaved\n")?
+        assert perform(dir, Op.merge(branch_at("clean", other))).1 == "Commit or stash your changes first."
+        assert std.sys.Fs.read_text(std.path.join(dir, "a.txt"))? == "unsaved\n"
+        assert does(dir, Op.stash())
+        assert does(dir, Op.merge(branch_at("clean", other)))
+        assert run(git(dir, ["log", "-1", "--format=%s"])).out.trim() == "Merge branch 'clean'"
+        assert perform(dir, Op.merge(branch_at("clean", other))).1 == "Already up to date"
+        assert does(dir, Op.pop())
+        assert std.sys.Fs.read_text(std.path.join(dir, "a.txt"))? == "unsaved\n"
+    }
+}
+
+test "a stash holds new files and survives a restore that can't work" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("stash")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        let _ = save(dir, "a.txt", "one\n")?
+        put(dir, "a.txt", "two\n")?
+        put(dir, "fresh.txt", "new\n")?
+        assert state(dir).stashes == 0
+        assert does(dir, Op.stash())
+        let s = state(dir)
+        assert s.stashes == 1
+        assert s.unstaged.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(dir, "fresh.txt"))?
+        // A hook sees the settings it would see in a terminal.
+        put(dir, "hooks/pre-commit", "#!/bin/sh\necho \"[$$GIT_LITERAL_PATHSPECS]\" > hook.txt\n")?
+        assert run(git(dir, ["config", "core.hooksPath", "hooks"])).ok
+        put(dir, ".git/info/exclude", "hook*\n")?
+        let head = save(dir, "a.txt", "three\n")?
+        assert std.sys.Fs.read_text(std.path.join(dir, "hook.txt"))? == "[]\n"
+        let (ok, why) = perform(dir, Op.pop())
+        assert !ok && why.contains("a.txt") && state(dir).stashes == 1 && state(dir).head == head
+        assert std.sys.Fs.read_text(std.path.join(dir, "a.txt"))? == "three\n"
+        assert does(dir, Op.revert(head, run(git(dir, ["rev-parse", "HEAD~1"])).out.trim()))
+        assert does(dir, Op.pop())
+        assert std.sys.Fs.read_text(std.path.join(dir, "a.txt"))? == "two\n" && std.sys.Fs.read_text(std.path.join(dir, "fresh.txt"))? == "new\n"
+        assert state(dir).stashes == 0
+    }
+}
+
+/// Loads an empty repository, one with commits, then a missing one. Answers what went wrong, or "".
+fn use_workers(w: Workers, dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    w.send(.Load { ticket: 1, dir: dir.clone() })
+    let empty = match wait_for(w, |a| !(a is .Handled { .. })) { .Loaded { snap, .. } => snap.history.rows.len(), _ => 99u64 }
+    if empty != 0 { return "empty repository" }
+    for i in 0..3u64 {
+        put(dir, "f.txt", "${i}\n")?
+        if !does(dir, Op.stage(state(dir).unstaged)) || !does(dir, Op.commit("change ${i}")) { return "commit" }
+    }
+    if !run(git(dir, ["tag", "v1"])).ok { return "tag" }
+    w.send(.Refresh { ticket: 2, dir: dir.clone() })
+    let ok = match wait_for(w, |a| a is .Loaded { .. }) {
+        .Loaded { ticket, snap } => {
+            let (from, to) = snap.marks_at(0)
+            ticket == 2 && snap.history.rows.len() == 3 && !snap.first && to - from == 2 && snap.history.subject(0) == "change 2"
+        }
+        _ => false
+    }
+    if !ok { return "refresh" }
+    w.send(.Load { ticket: 3, dir: "${dir}/nowhere" })
+    let why = match wait_for(w, |a| a is .Failed { .. }) { .Failed { ticket, text } => if ticket == 3 { text.clone() } else { "" }, _ => "" }
+    if why.starts_with("There is no folder") { "" } else { "missing folder" }
+}
+
+test "the workers load a repository and report one that isn't there" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let dir = scratch("work")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        let w = Workers.start()
+        let wrong = try { use_workers(w, dir)? } catch { std.sys.IoError { .. } => "file error" }
+        w.stop()
+        assert wrong == ""
+    }
+}

@@ -1,0 +1,253 @@
+/// The commit list and its graph.
+namespace bloodline
+
+const NODE_R: f32 = 10.0
+
+fn lane_x(lane: u16) -> f32 { 14.0 + lane.to_f32() * LANE_W + LANE_W * 0.5 }
+
+/// Columns of the list, from the width it has.
+@derive(Copy)
+struct Cols { w: f32, graph: f32, author: f32, date: f32, sha: f32 }
+
+fn cols(w: f32, graph: f32) -> Cols {
+    let room = w - graph
+    Cols {
+        w, graph
+        author: if room > 520.0 { 136.0 } else { 0.0 }
+        date: if room > 380.0 { 100.0 } else { 0.0 }
+        sha: if room > 640.0 { 74.0 } else { 0.0 }
+    }
+}
+
+/// The widest lane drawn between two rows: the graph takes only the room it needs.
+fn lanes_between(h: History, from: u64, to: u64) -> u64 {
+    let most: u64 = 0
+    for i in from..std.num.min(to, h.rows.len()) {
+        most = std.num.max(most, h.rows[i].lane.to_u64())
+        for e in h.edge_at[i].to_u64()..h.edge_at[i + 1].to_u64() { most = std.num.max(most, h.edges[e].lane.to_u64()) }
+    }
+    most + 1
+}
+
+fn centre(mut v: ui.View<Msg>, a: App) {
+    let w = a.w - a.side_w() - a.panel_w() - 1.0
+    let lead = a.lead()
+    let at = std.f32.floor(a.scroll(.Commits).at / ROW_H).to_u64()
+    let from = at - std.num.min(at, lead)
+    let lanes = lanes_between(a.snap.history, from, from + std.f32.ceil(a.view_h(.Commits) / ROW_H).to_u64() + 1)
+    // Whole steps, so the text doesn't shift at every scrolled row.
+    let shown = std.num.clamp((lanes + 1) / 2 * 2, 2, if w > 900.0 { 18 } else { 10 })
+    let graph = std.f32.round(v.spring("graph", shown.to_f32() * LANE_W + 24.0, motion.SNAP))
+    let c = cols(w - BAR_W, graph)
+    v.col("centre", ui.Box { w: px(w), h: .Fill }) { mut v =>
+        head_row_of_list(mut v, a, c)
+        if a.commit_count() == 0 && !a.loading && !a.dirty() {
+            v.col("none", ui.Box { w: .Fill, h: px(a.view_h(.Commits)), align: .Center, justify: .Center }) { mut v =>
+                let st = v.style(ui.Style { font: sans(13.5), color: .Some(rgb(MUTED)) })
+                v.text("t", "No commits yet. Add a file to this folder to make the first one.", st)
+            }
+        } else {
+            rows(mut v, "list", a, .Commits, a.hits) { mut v, i =>
+                if i < lead { work_line(mut v, a, i, c) } else { commit_line(mut v, a, i, (i - lead).to_u32(), c) }
+            }
+        }
+        if a.diff_open { diff_view(mut v, a, w) }
+    }
+}
+
+fn head_row_of_list(mut v: ui.View<Msg>, a: App, c: Cols) {
+    let st = v.style(ui.Style { bg: .Some(rgb(BG)) })
+    v.row("head", ui.Box { style: st, w: .Fill, h: px(HEAD_H) }) { mut v =>
+        let f = bold(10.0)
+        let dim = rgb(FAINT)
+        ink(mut v, "GRAPH", 16.0, 0.0, 80.0, HEAD_H, f, dim)
+        ink(mut v, "COMMIT", c.graph + 8.0, 0.0, 200.0, HEAD_H, f, dim)
+        if c.author > 0.0 { ink(mut v, "AUTHOR", c.w - c.sha - c.date - c.author, 0.0, c.author, HEAD_H, f, dim) }
+        if c.date > 0.0 { ink(mut v, "DATE", c.w - c.sha - c.date, 0.0, c.date, HEAD_H, f, dim) }
+        if c.sha > 0.0 { ink(mut v, "SHA", c.w - c.sha, 0.0, c.sha, HEAD_H, f, dim) }
+        fill(mut v, 0.0, HEAD_H - 1.0, a.w, 1.0, 0.0, rgb(LINE))
+    }
+}
+
+fn row_style(mut v: ui.View<Msg>, picked: bool, color: ui.Color) -> ui.StyleId {
+    let bg = if picked { rgb(BG).mix_srgb(color, 0.17) } else { rgb(BG) }
+    v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if picked { bg } else { rgb(0x141925) }), clip_children: true })
+}
+
+/// The line for uncommitted changes, above the newest commit.
+fn work_line(mut v: ui.View<Msg>, a: App, i: u64, c: Cols) {
+    let picked = a.row == WORK
+    let color = rgb(AMBER)
+    let st = row_style(mut v, picked, color)
+    let head = a.head_row()
+    let lane: u16 = if head == 0 && a.commit_count() > 0 { a.snap.history.rows[0].lane } else { 0 }
+    let x = lane_x(lane)
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(ROW_H) }) { mut v =>
+        if picked { fill(mut v, 0.0, 0.0, 3.0, ROW_H, 0.0, color) }
+        // Dots lead down to the commit these changes are on, when it is the next line.
+        if head == 0 { for k in 0..2u64 { fill(mut v, x - 1.0, 24.0 + k.to_f32() * 4.0, 2.0, 2.0, 1.0, color) } }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 7.0, 8.0, 14.0, 14.0), fill: rgb(BG), radius: 7.0, border_w: 2.0, border_color: color })
+        let label = "Uncommitted changes"
+        ink(mut v, label, c.graph + 8.0, 0.0, 300.0, ROW_H, bold(13.0), rgb(TEXT))
+        let at = c.graph + 20.0 + v.measure_text(label, bold(13.0))
+        count_chip(mut v, at, I_EDIT, a.status.unstaged.len(), rgb(AMBER))
+        count_chip(mut v, at + 50.0, I_CHECK, a.status.staged.len(), rgb(GREEN))
+    }
+    v.on_click(.Work)
+}
+
+fn count_chip(mut v: ui.View<Msg>, x: f32, glyph: str, n: u64, color: ui.Color) {
+    if n == 0 { return }
+    ink(mut v, glyph, x, 0.0, 14.0, ROW_H, icon(10.5), color)
+    ink(mut v, "${n}", x + 18.0, 0.0, 40.0, ROW_H, medium(12.0), color)
+}
+
+fn commit_line(mut v: ui.View<Msg>, a: App, i: u64, row: u32, c: Cols) {
+    let h = a.snap.history
+    let ix = row.to_u64()
+    let r = h.rows[ix]
+    let color = lane_color(r.color)
+    let picked = a.row == row
+    let dim = a.searching() && !a.is_hit(row)
+    let strength = if dim { 0.32 } else { 1.0 }
+    let st = row_style(mut v, picked, color)
+    let mid = ROW_H * 0.5
+    let x = lane_x(r.lane)
+    let merge = r.par1 - r.par0 > 1
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(ROW_H) }) { mut v =>
+        if picked { fill(mut v, 0.0, 0.0, 3.0, ROW_H, 0.0, color) }
+        let bends = false
+        for k in h.edge_at[ix].to_u64()..h.edge_at[ix + 1].to_u64() {
+            let e = h.edges[k]
+            let ex = lane_x(e.lane)
+            let ink_of = lane_color(e.color).with_alpha(if dim { 0.4 } else { 1.0 })
+            if ex > c.graph { if e.lane != r.lane { bends = bends || !(e.kind is .Through) }; continue }
+            match e.kind {
+                .Through => fill(mut v, ex - 1.0, 0.0, 2.0, ROW_H, 0.0, ink_of)
+                .Into => if e.lane == r.lane { fill(mut v, ex - 1.0, 0.0, 2.0, mid, 0.0, ink_of) } else { bends = true }
+                .Out => if e.lane == r.lane { fill(mut v, ex - 1.0, mid, 2.0, mid, 0.0, ink_of) } else { bends = true }
+            }
+        }
+        if x + NODE_R <= c.graph { node(mut v, h, ix, x, mid, color, merge, dim) } else {
+            // Its lane is past the edge of the graph: an arrow in its color points there.
+            ink(mut v, I_RIGHT, c.graph - 4.0, 0.0, 12.0, ROW_H, icon(8.0), color.with_alpha(strength))
+        }
+        let left = c.graph + 8.0
+        let right = c.w - c.sha - c.date - c.author - 14.0
+        let at = pills(mut v, a, row, left, right, dim)
+        let font = if picked { medium(13.0) } else { sans(13.0) }
+        let subject = fit(mut v, h.subject(ix).to_owned(), right - at, font)
+        ink(mut v, subject, at, 0.0, right - at + 4.0, ROW_H, font, rgb(if merge && !picked { MUTED } else { TEXT }).with_alpha(strength))
+        if c.author > 0.0 {
+            let who = fit(mut v, h.author(ix).to_owned(), c.author - 12.0, sans(12.0))
+            ink(mut v, who, c.w - c.sha - c.date - c.author, 0.0, c.author, ROW_H, sans(12.0), rgb(MUTED).with_alpha(strength))
+        }
+        if c.date > 0.0 { ink(mut v, ago(r.time, a.now, a.zone), c.w - c.sha - c.date, 0.0, c.date, ROW_H, sans(12.0), rgb(FAINT).with_alpha(strength)) }
+        if c.sha > 0.0 {
+            let short = h.sha(ix)[0..7].clone()
+            ink(mut v, short, c.w - c.sha, 0.0, c.sha, ROW_H, mono(11.5), rgb(FAINT).with_alpha(strength))
+        }
+        if bends {
+            v.canvas_static("bends", ui.Size { w: c.graph, h: ROW_H }) { mut g => bend_edges(mut g, h, ix, x, merge, c.graph, if dim { 0.4 } else { 1.0 }) }
+        }
+    }
+    v.on_click(.Select { row })
+    row_input(mut v, row, NO_ITEM)
+}
+
+/// The commit itself: its author's initials, or a dot for a merge.
+fn node(mut v: ui.View<Msg>, h: History, ix: u64, x: f32, mid: f32, color: ui.Color, merge: bool, dim: bool) {
+    let c = if dim { rgb(BG).mix_srgb(color, 0.4) } else { color }
+    if merge { fill(mut v, x - 5.0, mid - 5.0, 10.0, 10.0, 5.0, c); return }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x - NODE_R, mid - NODE_R, NODE_R * 2.0, NODE_R * 2.0), fill: rgb(BG).mix_srgb(c, 0.28), radius: NODE_R, border_w: 1.8, border_color: c
+    })
+    ink(mut v, initials(h.author(ix).to_owned()), x - NODE_R, mid - NODE_R, NODE_R * 2.0, NODE_R * 2.0, ui.Font { align: .Center, ..bold(8.0) }, rgb(TEXT).with_alpha(if dim { 0.4 } else { 0.95 }))
+}
+
+/// Lines that change lane: out along the row, then round a corner.
+fn bend_edges(mut g: ui.canvas.Ctx, h: History, ix: u64, x: f32, merge: bool, width: f32, alpha: f32) {
+    let mid = ROW_H * 0.5
+    let r = h.rows[ix]
+    let gap = if merge { 5.0 } else { NODE_R }
+    for k in h.edge_at[ix].to_u64()..h.edge_at[ix + 1].to_u64() {
+        let e = h.edges[k]
+        if e.lane == r.lane || e.kind is .Through { continue }
+        let ex = lane_x(e.lane)
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink: lane_color(e.color).with_alpha(alpha) }
+        let dir: f32 = if ex > x { 1.0 } else { -1.0 }
+        if ex > width {
+            // Its lane is past the edge of the graph.
+            if x + gap < width { g.line(ui.canvas.Pt.new(x + gap, mid), ui.canvas.Pt.new(width, mid), st) }
+            continue
+        }
+        let turn: f32 = 8.0
+        let far = if e.kind is .Out { mid + turn } else { mid - turn }
+        let end = if e.kind is .Out { ROW_H } else { 0.0 }
+        let start = x + dir * gap
+        let corner = ex - dir * turn
+        if (corner - start) * dir > 0.0 { g.line(ui.canvas.Pt.new(start, mid), ui.canvas.Pt.new(corner, mid), st) }
+        g.quad_bezier(ui.canvas.Pt.new(corner, mid), ui.canvas.Pt.new(ex, mid), ui.canvas.Pt.new(ex, far), st)
+        g.line(ui.canvas.Pt.new(ex, far), ui.canvas.Pt.new(ex, end), st)
+    }
+}
+
+/// Draws the names on a commit from `x` and answers where the message starts.
+fn pills(mut v: ui.View<Msg>, a: App, row: u32, x: f32, right: f32, dim: bool) -> f32 {
+    let alpha: f32 = if dim { 0.32 } else { 1.0 }
+    let (from, to) = a.snap.marks_at(row)
+    if from == to { return x }
+    let color = lane_color(a.snap.history.rows[row.to_u64()].color)
+    let at = x
+    let hidden: u64 = 0
+    for k in from..to {
+        let i = a.snap.marks[k].1.to_u64()
+        // A remote branch level with its local one is a cloud on the local name.
+        if a.snap.refs[i].kind is .Remote && followed(a, from, to, a.snap.refs[i].name) { continue }
+        let level = a.snap.refs[i].kind is .Local && has_remote_here(a, from, to, a.snap.refs[i].name, a.snap.refs[i].upstream)
+        let name = fit(mut v, a.snap.refs[i].name, 190.0, medium(11.0))
+        let w = v.measure_text(name, medium(11.0)) + 26.0 + (if level { 16.0 } else { 0.0 })
+        if at + w > right - 60.0 || at - x > 420.0 { hidden += 1; continue }
+        let solid = a.snap.refs[i].head
+        let back = if solid { color } else { rgb(BG).mix_srgb(color, 0.2) }
+        let text = if solid { rgb(BG) } else { rgb(TEXT).mix_srgb(color, 0.35) }
+        let top = (ROW_H - 19.0) * 0.5
+        let alpha = if solid { std.num.max(alpha, 0.75) } else { alpha }
+        fill(mut v, at, top, w, 19.0, 5.0, tint(BG, back, if dim { 0.4 } else { 1.0 }))
+        let glyph = match a.snap.refs[i].kind { .Local => if solid { I_CHECK } else { "" }, .Remote => I_CLOUD, .Tag => I_TAG, .Stash => I_STASH }
+        if glyph == "" {
+            fill(mut v, at + 9.0, ROW_H * 0.5 - 2.5, 5.0, 5.0, 2.5, color.with_alpha(alpha))
+        } else { ink(mut v, glyph, at + 4.0, 0.0, 15.0, ROW_H, icon(9.0), text.with_alpha(alpha)) }
+        ink(mut v, name, at + 20.0, 0.0, w, ROW_H, medium(11.0), text.with_alpha(alpha))
+        if level { ink(mut v, I_CLOUD, at + w - 19.0, 0.0, 14.0, ROW_H, icon(9.0), text.with_alpha(alpha * 0.8)) }
+        at += w + 5.0
+    }
+    if hidden > 0 {
+        let more = "+${hidden}"
+        ink(mut v, more, at, 0.0, 40.0, ROW_H, medium(11.0), rgb(MUTED).with_alpha(alpha))
+        at += v.measure_text(more, medium(11.0)) + 5.0
+    }
+    at + 3.0
+}
+
+fn followed(a: App, from: u64, to: u64, remote: str) -> bool {
+    for k in from..to {
+        let i = a.snap.marks[k].1.to_u64()
+        if a.snap.refs[i].kind is .Local && pair(a.snap.refs[i].name, a.snap.refs[i].upstream, remote) { return true }
+    }
+    false
+}
+
+fn has_remote_here(a: App, from: u64, to: u64, name: str, upstream: str) -> bool {
+    for k in from..to {
+        let i = a.snap.marks[k].1.to_u64()
+        if a.snap.refs[i].kind is .Remote && pair(name, upstream, a.snap.refs[i].name) { return true }
+    }
+    false
+}
+
+/// Whether `remote`, such as `origin/topic`, is the published side of the local branch `name`.
+fn pair(name: str, upstream: str, remote: str) -> bool {
+    if upstream != "" { return upstream == remote }
+    remote.ends_with("/${name}") && std.text.find_byte_in(remote, 0, remote.len, '/') + 1 + name.len == remote.len
+}

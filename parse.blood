@@ -1,0 +1,302 @@
+/// Parsers for Git's machine-readable output.
+namespace bloodline
+
+const FS: u8 = '\x1f'
+
+/// The first 16 hex digits of the object name at `at`, as a map key.
+pub fn sha_key(b: [u8], at: u64) -> u64 {
+    let k: u64 = 0
+    let end = std.num.min(at + 16, b.len())
+    for i in at..end { k = (k << 4) | hex_val(b[i]).to_u64() }
+    k
+}
+
+fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 0 }
+}
+
+/// The offset of the first `c` in `b[from..end]`, or `end`.
+fn find_byte(b: [u8], from: u64, end: u64, c: u8) -> u64 { std.bytes.find_byte(b, from, end, c) }
+
+fn digits(b: [u8], from: u64, to: u64) -> i64 {
+    let n: i64 = 0
+    for i in from..to {
+        let c = b[i]
+        if c >= '0' && c <= '9' && n < 100_000_000_000_000 { n = n * 10 + (c - '0').to_i64() }
+    }
+    n
+}
+
+/// Arguments of the `git log` that `parse_history` reads.
+pub const LOG_FORMAT: str = "--format=%H%x1f%P%x1f%at%x1f%an%x1f%ae%x1f%s"
+
+/// Parses NUL-separated `LOG_FORMAT` records and lays out the graph.
+pub fn parse_history(move text: str) -> History {
+    let h = History {}
+    let raw: Vec<u64> = []
+    let guess = text.len() / 160 + 1
+    h.rows.reserve(guess)
+    {
+        let b: [u8] = text
+        let n = b.len()
+        let at: u64 = 0
+        while at < n {
+            let end = find_byte(b, at, n, 0)
+            let p0 = find_byte(b, at, end, FS)
+            let p1 = find_byte(b, std.num.min(p0 + 1, end), end, FS)
+            let p2 = find_byte(b, std.num.min(p1 + 1, end), end, FS)
+            let p3 = find_byte(b, std.num.min(p2 + 1, end), end, FS)
+            let p4 = find_byte(b, std.num.min(p3 + 1, end), end, FS)
+            if p4 < end && p0 - at >= 40 {
+                let sha_len = p0 - at
+                h.sha_len = sha_len.to_u32()
+                let first = raw.len()
+                let q = p0 + 1
+                while q + sha_len <= p1 {
+                    raw.push(sha_key(b, q))
+                    q += sha_len + 1
+                }
+                let row = h.rows.len().to_u32()
+                h.index.insert(sha_key(b, at), row)
+                h.rows.push(Row {
+                    sha: at.to_u32(), author: (p2 + 1).to_u32(), email: (p3 + 1).to_u32()
+                    subject: (p4 + 1).to_u32(), end: end.to_u32(), time: digits(b, p1 + 1, p2)
+                    par0: first.to_u32(), par1: raw.len().to_u32(), lane: 0, color: 0
+                })
+            }
+            at = end + 1
+        }
+    }
+    h.text = move text
+    layout(mut h, raw)
+    h
+}
+
+/// Arguments of the `git for-each-ref` that `parse_refs` reads.
+pub const REF_FORMAT: str = "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(HEAD)%1f%(upstream:short)%1f%(upstream:track,nobracket)"
+
+pub fn parse_refs(text: str) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for line in text.lines() {
+        let f = line.split("\x1f")
+        if f.len() < 6 { continue }
+        let full = f[0].clone()
+        let kind = RefKind.Local
+        let cut: u64 = 0
+        if full.starts_with("refs/heads/") {
+            cut = 11
+        } else if full.starts_with("refs/remotes/") {
+            if full.ends_with("/HEAD") { continue }
+            kind = .Remote
+            cut = 13
+        } else if full.starts_with("refs/tags/") {
+            kind = .Tag
+            cut = 10
+        } else if full == "refs/stash" {
+            kind = .Stash
+            cut = 5
+        } else { continue }
+        // An annotated tag names a tag object; `*objectname` is the commit it points to.
+        let sha = if f[2].is_empty() { f[1].clone() } else { f[2].clone() }
+        let ahead: u64 = 0
+        let behind: u64 = 0
+        for part in f[5].split(", ") {
+            if part.starts_with("ahead ") { ahead = std.num.parse_u64(part[6..]) ?? 0 }
+            if part.starts_with("behind ") { behind = std.num.parse_u64(part[7..]) ?? 0 }
+        }
+        out.push(Ref {
+            kind, name: full[cut..].clone(), full: move full, sha: move sha
+            head: f[3] == "*", upstream: f[4].clone(), ahead, behind, gone: f[5] == "gone"
+        })
+    }
+    out
+}
+
+fn change_of(c: u8) -> Change {
+    match c {
+        'A' => .Added
+        'M' | 'T' => .Modified
+        'D' => .Deleted
+        'R' | 'C' => .Renamed
+        'U' => .Conflict
+        '?' => .Untracked
+        _ => .Other
+    }
+}
+
+fn status_letter(raw: str) -> u8 {
+    let parts = raw.split(" ")
+    let last = parts[parts.len() - 1]
+    if last.is_empty() { 'M' } else { last.byte(0) }
+}
+
+/// Parses `git diff-tree -r -M --raw --numstat -z`: every raw record, then every numstat record.
+pub fn parse_files(text: str) -> Vec<FileChange> {
+    let out: Vec<FileChange> = []
+    let f = text.split("\0")
+    let i: u64 = 0
+    let stat: u64 = 0
+    while i < f.len() {
+        let s = f[i].trim()
+        if s.starts_with(":") {
+            // `:mode mode sha sha STATUS`, where a rename adds a score, as in `R090`.
+            let change = change_of(status_letter(s))
+            if change == .Renamed && i + 2 < f.len() {
+                out.push(FileChange { path: f[i + 2].clone(), old_path: f[i + 1].clone(), change })
+                i += 3
+            } else if i + 1 < f.len() {
+                out.push(FileChange { path: f[i + 1].clone(), change })
+                i += 2
+            } else { break }
+            continue
+        }
+        let cols = f[i].split("\t")
+        if cols.len() == 3 && stat < out.len() {
+            out[stat].binary = cols[0] == "-"
+            out[stat].adds = (std.num.parse_u64(cols[0].trim()) ?? 0).to_u32()
+            out[stat].dels = (std.num.parse_u64(cols[1]) ?? 0).to_u32()
+            stat += 1
+            // A rename leaves the third column empty and puts both paths in their own fields.
+            if cols[2].is_empty() { i += 2 }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The working tree: staged files and unstaged files, and the current branch.
+pub struct Status {
+    pub branch: str = ""
+    /// The commit checked out, or "(initial)" before the first one.
+    pub head: str = ""
+    pub detached: bool = false
+    pub stashes: u64 = 0
+    pub unstaged: Vec<FileChange> = []
+    pub staged: Vec<FileChange> = []
+}
+
+/// The part of `s` after its `n`th space.
+fn after_spaces(s: str, n: u64) -> str {
+    let left = n
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == ' ' {
+            left -= 1
+            if left == 0 { return s[i + 1..].clone() }
+        }
+    }
+    ""
+}
+
+/// Parses `git status --porcelain=v2 -z --branch`.
+pub fn parse_status(text: str) -> Status {
+    let st = Status {}
+    let f = text.split("\0")
+    let i: u64 = 0
+    while i < f.len() {
+        let s = f[i].clone()
+        if s.starts_with("# branch.head ") {
+            st.branch = s[14..].clone()
+            st.detached = st.branch == "(detached)"
+        } else if s.starts_with("# branch.oid ") {
+            st.head = s[13..].clone()
+        } else if s.starts_with("# stash ") {
+            st.stashes = std.num.parse_u64(s[8..]) ?? 0
+        } else if s.starts_with("1 ") || s.starts_with("2 ") {
+            let renamed = s.starts_with("2 ")
+            let x = s.byte(2)
+            let y = s.byte(3)
+            let path = after_spaces(s, if renamed { 9 } else { 8 })
+            let old = if renamed && i + 1 < f.len() { f[i + 1].clone() } else { "" }
+            if x != '.' {
+                st.staged.push(FileChange { path: path.clone(), old_path: old.clone(), change: change_of(x), staged: true })
+            }
+            if y != '.' { st.unstaged.push(FileChange { path: path.clone(), change: change_of(y) }) }
+            if renamed { i += 1 }
+        } else if s.starts_with("u ") {
+            st.unstaged.push(FileChange { path: after_spaces(s, 10), change: .Conflict })
+        } else if s.starts_with("? ") {
+            st.unstaged.push(FileChange { path: s[2..].clone(), change: .Untracked })
+        }
+        i += 1
+    }
+    st
+}
+
+/// Diffs longer than this are cut: nobody reads them, and Git can print gigabytes.
+pub const MAX_DIFF_LINES: u64 = 50_000
+
+/// Parses a unified diff of one file.
+pub fn parse_diff(path: str, move text: str) -> Diff {
+    let d = Diff { path: path.clone() }
+    {
+        let b: [u8] = text
+        let at: u64 = 0
+        let old_no: u32 = 0
+        let new_no: u32 = 0
+        let old_left: u32 = 0
+        let new_left: u32 = 0
+        while at < b.len() {
+            if d.lines.len() >= MAX_DIFF_LINES { d.truncated = true; break }
+            let end = find_byte(b, at, b.len(), '\n')
+            let stop = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+            let c: u8 = if end > at { b[at] } else { ' ' }
+            if old_left > 0 || new_left > 0 {
+                let from = std.num.min(at + 1, stop).to_u32()
+                let to = stop.to_u32()
+                if c == '+' && new_left > 0 {
+                    d.lines.push(DiffLine { kind: .Add, old_no: 0, new_no, from, to })
+                    new_no += 1
+                    new_left -= 1
+                    d.adds += 1
+                } else if c == '-' && old_left > 0 {
+                    d.lines.push(DiffLine { kind: .Del, old_no, new_no: 0, from, to })
+                    old_no += 1
+                    old_left -= 1
+                    d.dels += 1
+                } else if c == '\\' {
+                    d.lines.push(DiffLine { kind: .Note, old_no: 0, new_no: 0, from: at.to_u32(), to })
+                } else {
+                    d.lines.push(DiffLine { kind: .Context, old_no, new_no, from, to })
+                    old_no += 1
+                    new_no += 1
+                    old_left = if old_left > 0 { old_left - 1 } else { 0 }
+                    new_left = if new_left > 0 { new_left - 1 } else { 0 }
+                }
+            } else if c == '@' {
+                let nums = hunk_header(b, at, end)
+                old_no = nums[0]
+                old_left = nums[1]
+                new_no = nums[2]
+                new_left = nums[3]
+                d.lines.push(DiffLine { kind: .Hunk, old_no, new_no, from: at.to_u32(), to: stop.to_u32() })
+            } else if c == '\\' {
+                d.lines.push(DiffLine { kind: .Note, old_no: 0, new_no: 0, from: at.to_u32(), to: stop.to_u32() })
+            } else if c == 'B' && text[at..stop].starts_with("Binary files ") {
+                d.binary = true
+            }
+            at = end + 1
+        }
+    }
+    d.text = move text
+    d
+}
+
+/// `[old start, old count, new start, new count]` of `@@ -a,b +c,d @@`.
+fn hunk_header(b: [u8], from: u64, end: u64) -> [u32; 4] {
+    let out: [u32; 4] = [0, 1, 0, 1]
+    let slot: u64 = 0
+    let i = from + 2
+    while i < end && b[i] != '@' {
+        let c = b[i]
+        if c == '-' { slot = 0 } else if c == '+' { slot = 2 } else if c == ',' { slot += 1 } else if c >= '0' && c <= '9' {
+            let j = i
+            while j < end && b[j] >= '0' && b[j] <= '9' { j += 1 }
+            if slot < 4 { out[slot] = digits(b, i, j).to_u32() }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}

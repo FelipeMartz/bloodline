@@ -1,0 +1,248 @@
+/// Menus, dialogs, the command palette and the repository picker.
+namespace bloodline
+
+fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(0x161B26)), border_w: 1.0, border: .Some(rgb(0x2B3448)), radius: 14.0, corners: .Squircle, overlay: true, blocks_input: true
+        shadow_blur: 48.0, shadow_dy: 18.0, shadow_alpha: 0.6, clip_children: true, fade_enter: true
+    })
+}
+
+/// Everything behind a dialog, darkened; a click there closes it.
+fn veil(mut v: ui.View<Msg>, alpha: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4, 6, 10, alpha)), overlay: true, blocks_input: true, fade_enter: true })
+    v.stack("veil", ui.Box { style: st, w: .Fill, h: .Fill }) { mut _v => {} }
+    v.on_click(.Close)
+}
+
+fn overlays(mut v: ui.View<Msg>, a: App) {
+    match a.overlay {
+        .None => {}
+        .Menu { row, item, x, y } => menu(mut v, a, row, item, x, y)
+        .Branch { row } => branch_dialog(mut v, a, row)
+        .Palette => palette(mut v, a)
+        .Picker => {
+            veil(mut v, 0.6)
+            v.col("pick", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.spacer("top", .Fill, px(90.0))
+                let st = card_style(mut v)
+                v.col("card", ui.Box { style: st, w: px(640.0), h: .Hug }) { mut v => picker(mut v, a) }
+            }
+        }
+    }
+}
+
+const MENU_W: f32 = 268.0
+
+fn menu(mut v: ui.View<Msg>, a: App, row: u32, item: u32, x: f32, y: f32) {
+    let entries: Vec<(str, str, Msg)> = []
+    let at = row
+    if item != NO_ITEM && item.to_u64() < a.snap.refs.len() {
+        let k = item.to_u64()
+        at = a.snap.refs[k].row
+        let stash = a.snap.refs[k].kind is .Stash
+        if stash { entries.push((I_RESTORE, "Restore the newest stash", Msg.Pop)) } else if !a.snap.refs[k].head {
+            entries.push((I_CHECK, "Check out ${a.snap.refs[k].name}", Msg.Checkout { item }))
+            entries.push((I_MERGE, "Merge into ${a.branch_name()}", Msg.Merge { item }))
+        }
+        entries.push((I_COPY, "Copy name", Msg.Copy { text: a.snap.refs[k].name.clone() }))
+    }
+    if at.to_u64() < a.commit_count() {
+        if item == NO_ITEM {
+            let (from, to) = a.snap.marks_at(at)
+            for m in from..std.num.min(to, from + 4) {
+                let k = a.snap.marks[m].1
+                if !a.snap.refs[k.to_u64()].head { entries.push((I_CHECK, "Check out ${a.snap.refs[k.to_u64()].name}", Msg.Checkout { item: k })) }
+            }
+            if from < to && at != a.head_row() {
+                let k = a.snap.marks[from].1
+                entries.push((I_MERGE, "Merge ${a.snap.refs[k.to_u64()].name} into ${a.branch_name()}", Msg.Merge { item: k }))
+            }
+        }
+        let ix = at.to_u64()
+        entries.push((I_PLUS, "Create a branch here", Msg.AskBranch { row: at }))
+        entries.push((I_RIGHT, "Check out this commit", Msg.Detach { row: at }))
+        if a.single(at) is .Some(_) {
+            entries.push((I_PULL, "Cherry-pick this commit", Msg.Pick { row: at }))
+            entries.push((I_UNDO, "Revert this commit", Msg.Revert { row: at }))
+        }
+        entries.push((I_COPY, "Copy SHA", Msg.Copy { text: a.snap.history.sha(ix).to_owned() }))
+        entries.push((I_COPY, "Copy message", Msg.Copy { text: a.snap.history.subject(ix).to_owned() }))
+    }
+    let h = entries.len().to_f32() * 32.0 + 12.0
+    let left = std.num.clamp(x, 4.0, std.num.max(a.w - MENU_W - 8.0, 4.0))
+    let top = std.num.clamp(y, 4.0, std.num.max(a.h - h - 8.0, 4.0))
+    veil(mut v, 0.0)
+    v.col("menu", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("y", .Fill, px(top))
+        v.row("x", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.spacer("x", px(left), px(1.0))
+            let base = card_style(mut v)
+            let look = v.lookup_style(base)
+            let st = v.style(ui.Style { pad: ui.Insets.all(6.0), radius: 10.0, ..look })
+            v.col("card", ui.Box { style: st, w: px(MENU_W), h: .Hug }) { mut v =>
+                for i in 0..entries.len() {
+                    let label = fit(mut v, entries[i].1, MENU_W - 60.0, sans(13.0))
+                    tap(mut v, "e${i}", entries[i].1, MENU_W - 12.0, 32.0, ui.Color.clear(), rgb(0x232C3F), 7.0, entries[i].2.clone()) { mut v =>
+                        ink(mut v, entries[i].0, 10.0, 0.0, 16.0, 32.0, icon(11.5), rgb(MUTED))
+                        ink(mut v, label, 36.0, 0.0, MENU_W - 40.0, 32.0, sans(13.0), rgb(TEXT))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn branch_dialog(mut v: ui.View<Msg>, a: App, row: u32) {
+    if row.to_u64() >= a.commit_count() { return }
+    veil(mut v, 0.6)
+    v.col("new", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.spacer("top", .Fill, px(150.0))
+        let look = v.lookup_style(card_style(mut v))
+        let st = v.style(ui.Style { pad: ui.Insets.all(20.0), ..look })
+        v.col("card", ui.Box { style: st, w: px(460.0), h: .Hug, gap: 14.0 }) { mut v =>
+            let title = v.style(ui.Style { font: bold(16.0), color: .Some(rgb(TEXT)) })
+            let muted = v.style(ui.Style { font: sans(12.5), color: .Some(rgb(MUTED)) })
+            v.text("title", "Create a branch", title)
+            let from = fit(mut v, "${a.snap.history.sha(row.to_u64())[0..7]}  ${a.snap.history.subject(row.to_u64())}", 415.0, sans(12.5))
+            v.text("from", from, muted)
+            let field = field_style(mut v, BG, a.name.value == "")
+            v.text_field("name", "Branch name", a.name, ui.FieldSpec { h: px(36.0), font: .Some(sans(14.0)), style: field }) { move change => .Name { change } }
+            v.on_key(.Enter, ui.Mods {}, .Create)
+            v.on_key(.Escape, ui.Mods {}, .Close)
+            let problem = branch_problem(a.name.value.trim())
+            v.row("foot", ui.Box { w: .Fill, h: px(34.0), gap: 8.0, align: .Center }) { mut v =>
+                let warn = v.style(ui.Style { font: sans(12.0), color: .Some(rgb(RED)) })
+                if a.name.value != "" && problem != "" { v.text("why", problem, warn) }
+                v.space()
+                text_tap(mut v, "cancel", "Cancel", false, true, .Close)
+                text_tap(mut v, "create", "Create and check out", true, problem == "", .Create)
+            }
+        }
+    }
+}
+
+fn text_tap(mut v: ui.View<Msg>, key: str, label: str, main: bool, on: bool, move msg: Msg) {
+    let w = v.measure_text(label, bold(12.5)) + 30.0
+    let bg = if main && on { rgb(ACCENT) } else { rgb(0x222A3B) }
+    let hover = if main && on { rgb(0xFF6882) } else { rgb(0x2B3448) }
+    tap(mut v, key, label, w, 32.0, bg, hover, 8.0, move msg) { mut v =>
+        ink(mut v, label, 0.0, 0.0, w, 32.0, ui.Font { align: .Center, ..bold(12.5) }, if main && on { rgb(0xFFFFFF) } else if on { rgb(TEXT) } else { rgb(FAINT) })
+    }
+}
+
+fn command_look(a: App, c: Command) -> (str, str) {
+    match c {
+        .Fetch => (I_FETCH, ""), .Pull => (I_PULL, ""), .Push => (I_PUSH, ""), .NewBranch => (I_PLUS, "Ctrl+B"), .Stash => (I_STASH, ""), .Pop => (I_RESTORE, ""), .OpenRepo => (I_FOLDER, "Ctrl+O")
+        .GoHead => (I_LAPTOP, "Ctrl+H"), .Changes => (I_EDIT, ""), .StageAll => (I_CHECK, ""), .Refresh => (I_FETCH, "F5")
+        .Ref(i) => match a.snap.refs[i.to_u64()].kind {
+            .Local => ("", "branch"), .Remote => (I_CLOUD, "remote"), .Tag => (I_TAG, "tag"), .Stash => (I_STASH, "stash")
+        }
+        .Commit(i) => ("", a.snap.history.sha(i.to_u64())[0..7].clone())
+    }
+}
+
+fn palette(mut v: ui.View<Msg>, a: App) {
+    veil(mut v, 0.5)
+    let w: f32 = 620.0
+    v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.spacer("top", .Fill, px(100.0))
+        let st = card_style(mut v)
+        v.col("card", ui.Box { style: st, w: px(w), h: .Hug }) { mut v =>
+            let bare = v.style(ui.Style { pad: ui.Insets.xy(18.0, 12.0), font: sans(16.0), color: .Some(rgb(if a.query.value == "" { FAINT } else { TEXT })), caret_ink: .Some(rgb(ACCENT)), bg: .Some(ui.Color.clear()) })
+            v.text_field("query", "Go to a branch, a commit or a command", a.query, ui.FieldSpec { h: px(52.0), font: .Some(sans(16.0)), style: bare }) { move change => .Query { change } }
+            v.on_key(.Down, ui.Mods {}, .PaletteStep { by: 1 })
+            v.on_key(.Up, ui.Mods {}, .PaletteStep { by: -1 })
+            v.on_key(.Enter, ui.Mods {}, .PaletteRun { ix: a.command })
+            v.on_key(.Escape, ui.Mods {}, .Close)
+            let line = v.style(ui.Style { bg: .Some(rgb(0x2B3448)) })
+            v.rect("line", ui.Box { style: line, w: .Fill, h: px(1.0) })
+            let pad = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+            v.col("found", ui.Box { style: pad, w: .Fill, h: .Hug }) { mut v =>
+                if a.commands.is_empty() {
+                    v.stack("none", ui.Box { w: .Fill, h: px(40.0) }) { mut v => ink(mut v, "Nothing matches", 12.0, 0.0, 300.0, 40.0, sans(13.0), rgb(MUTED)) }
+                }
+                for i in 0..a.commands.len() {
+                    let c = a.commands[i]
+                    let on = i == a.command
+                    let (glyph, hint) = command_look(a, c)
+                    let label = fit(mut v, a.command_label(c), w - 170.0, sans(13.5))
+                    tap(mut v, "c${i}", label, w - 16.0, 36.0, if on { rgb(0x262F43) } else { ui.Color.clear() }, rgb(0x20283A), 8.0, .PaletteRun { ix: i }) { mut v =>
+                        if glyph != "" { ink(mut v, glyph, 12.0, 0.0, 18.0, 36.0, icon(12.5), rgb(if on { ACCENT } else { MUTED })) }
+                        else if c is .Ref(_) { branch_glyph(mut v, 15.0, 11.0, rgb(if on { ACCENT } else { MUTED })) }
+                        else { fill(mut v, 17.0, 14.0, 8.0, 8.0, 4.0, rgb(if on { ACCENT } else { MUTED })) }
+                        ink(mut v, label, 42.0, 0.0, w - 160.0, 36.0, sans(13.5), rgb(TEXT))
+                        ink(mut v, hint, 0.0, 0.0, w - 30.0, 36.0, ui.Font { align: .Right, ..sans(11.5) }, rgb(FAINT))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The path, its folders, and the repositories opened before.
+fn picker(mut v: ui.View<Msg>, a: App) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
+    v.col("in", ui.Box { style: st, w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let title = v.style(ui.Style { font: bold(16.0), color: .Some(rgb(TEXT)) })
+        v.text("title", "Open a repository", title)
+        if !a.recent.is_empty() {
+            let small = v.style(ui.Style { font: bold(10.5), color: .Some(rgb(FAINT)) })
+            v.text("recent", "RECENT", small)
+            v.row("recents", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..std.num.min(a.recent.len(), 4) {
+                    let name = fit(mut v, repo_name(a.recent[i]), 110.0, medium(12.5))
+                    let w = v.measure_text(name, medium(12.5)) + 40.0
+                    tap(mut v, "r${i}", a.recent[i], w, 32.0, rgb(0x222A3B), rgb(0x2B3448), 8.0, .OpenRepo { dir: a.recent[i].clone() }) { mut v =>
+                        ink(mut v, I_REPO, 8.0, 0.0, 18.0, 32.0, icon(11.5), rgb(ACCENT))
+                        ink(mut v, name, 31.0, 0.0, w, 32.0, medium(12.5), rgb(TEXT))
+                    }
+                }
+            }
+        }
+        v.row("where", ui.Box { w: .Fill, h: px(36.0), gap: 8.0, align: .Center }) { mut v =>
+            icon_tap(mut v, "up", "Go up one folder", I_UP, 34.0, .Browse { dir: std.path.parent(a.browsing) ?? a.browsing.clone() })
+            let field = field_style(mut v, BG, a.path.value == "")
+            v.text_field("path", "Folder path", a.path, ui.FieldSpec { h: px(34.0), font: .Some(mono(12.5)), style: field }) { move change => .Path { change } }
+            v.on_key(.Enter, ui.Mods {}, .OpenTyped)
+            v.on_key(.Escape, ui.Mods {}, .Close)
+            text_tap(mut v, "open", "Open", true, a.path.value.trim() != "", .OpenTyped)
+        }
+        let list = v.style(ui.Style { bg: .Some(rgb(BG)), radius: 10.0, corners: .Squircle, clip_children: true })
+        v.stack("folders", ui.Box { style: list, w: .Fill, h: px(a.view_h(.Pick)) }) { mut v =>
+            if a.folders.is_empty() {
+                ink(mut v, if a.folder_error != "" { a.folder_error.clone() } else { "No folders here" }, 14.0, 0.0, 400.0, 40.0, sans(12.5), rgb(MUTED))
+                return
+            }
+            rows(mut v, "list", a, .Pick, NO_TICKS) { mut v, i =>
+                let f = a.folders[i]
+                let st = v.style(ui.Style { bg: .Some(rgb(BG)), hover_bg: .Some(rgb(HOVER)) })
+                v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(PICK_ROW_H) }) { mut v =>
+                    ink(mut v, if f.repo { I_REPO } else { I_FOLDER }, 12.0, 0.0, 18.0, PICK_ROW_H, icon(13.0), rgb(if f.repo { ACCENT } else { FAINT }))
+                    ink(mut v, f.name, 40.0, 0.0, 400.0, PICK_ROW_H, if f.repo { medium(13.0) } else { sans(13.0) }, rgb(if f.repo { TEXT } else { MUTED }))
+                    if f.repo { ink(mut v, "Open", 0.0, 0.0, 570.0, PICK_ROW_H, ui.Font { align: .Right, ..medium(12.0) }, rgb(ACCENT)) }
+                }
+                v.on_click(if f.repo { Msg.OpenRepo { dir: f.path.clone() } } else { Msg.Browse { dir: f.path.clone() } })
+            }
+        }
+    }
+}
+
+fn welcome(mut v: ui.View<Msg>, a: App) {
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+        if a.loading {
+            v.space()
+            ui.kit.spinner(mut v, "spin", 22.0, rgb(ACCENT))
+            v.space()
+            return
+        }
+        v.spacer("top", .Fill, px(28.0))
+        if a.error != "" {
+            let st = v.style(ui.Style { bg: .Some(tint(BG, rgb(RED), 0.16)), radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(16.0, 11.0) })
+            let ink_st = v.style(ui.Style { font: sans(13.0), color: .Some(rgb(0xFFB3B3)) })
+            v.row("error", ui.Box { style: st, w: px(640.0), h: .Hug }) { mut v => v.text_box("text", a.error, .Fill, .Hug, ink_st) }
+        }
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 14.0, corners: .Squircle, clip_children: true })
+        v.col("card", ui.Box { style: st, w: px(640.0), h: .Hug }) { mut v => picker(mut v, a) }
+    }
+}

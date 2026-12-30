@@ -1,0 +1,147 @@
+/// Plain data shared by the Git worker threads and the window.
+namespace bloodline
+
+/// One commit. Text lives in `History.text`, so a row is a few integers and never allocates.
+@derive(Copy)
+pub struct Row {
+    pub sha: u32
+    pub author: u32
+    pub email: u32
+    pub subject: u32
+    pub end: u32
+    pub time: i64
+    /// First and one-past-last index into `History.parents`.
+    pub par0: u32
+    pub par1: u32
+    pub lane: u16
+    pub color: u8
+}
+
+/// A piece of the graph inside one row.
+@derive(Copy, Eq, Show)
+pub enum EdgeKind {
+    /// A line passing straight through the row.
+    Through
+    /// From the top of lane `lane` into the commit.
+    Into
+    /// From the commit out to the bottom of lane `lane`.
+    Out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub kind: EdgeKind
+    pub lane: u16
+    pub color: u8
+}
+
+/// A loaded history: Git's own output plus an index over it.
+pub struct History {
+    pub text: str = ""
+    pub sha_len: u32 = 40
+    pub rows: Vec<Row> = []
+    /// Row index of each parent, or `NO_ROW` when it wasn't loaded.
+    pub parents: Vec<u32> = []
+    pub edges: Vec<Edge> = []
+    /// `edges[edge_at[i]..edge_at[i + 1]]` belong to row `i`.
+    pub edge_at: Vec<u32> = []
+    pub lanes: u64 = 0
+    pub index: Map<u64, u32> = Map.new()
+    /// More commits exist than were loaded.
+    pub partial: bool = false
+}
+
+pub const NO_ROW: u32 = 4_294_967_295
+
+@derive(Copy, Eq, Show)
+pub enum RefKind { Local, Remote, Tag, Stash }
+
+/// A branch, tag or stash.
+pub struct Ref {
+    pub kind: RefKind
+    /// Full name, such as `refs/heads/main`.
+    pub full: str
+    /// Name to show, such as `main`.
+    pub name: str
+    pub sha: str
+    pub row: u32 = NO_ROW
+    pub head: bool = false
+    pub upstream: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub gone: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Added, Modified, Deleted, Renamed, Untracked, Conflict, Other }
+
+/// A changed file in a commit or in the working tree.
+pub struct FileChange {
+    pub path: str
+    pub old_path: str = ""
+    pub change: Change
+    pub adds: u32 = 0
+    pub dels: u32 = 0
+    pub binary: bool = false
+    pub staged: bool = false
+}
+
+/// The full message and changed files of one commit.
+pub struct Detail {
+    pub sha: str = ""
+    pub body: str = ""
+    pub committer: str = ""
+    pub commit_time: i64 = 0
+    pub files: Vec<FileChange> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Hunk, Context, Add, Del, Note }
+
+@derive(Copy)
+pub struct DiffLine {
+    pub kind: LineKind
+    pub old_no: u32
+    pub new_no: u32
+    pub from: u32
+    pub to: u32
+}
+
+pub struct Diff {
+    pub path: str = ""
+    pub text: str = ""
+    pub lines: Vec<DiffLine> = []
+    pub adds: u64 = 0
+    pub dels: u64 = 0
+    pub binary: bool = false
+    pub truncated: bool = false
+}
+
+pub fn History.sha(h: History, i: u64) -> view str {
+    let r = h.rows[i]
+    h.text[r.sha.to_u64()..r.sha.to_u64() + h.sha_len.to_u64()]
+}
+pub fn History.author(h: History, i: u64) -> view str {
+    let r = h.rows[i]
+    h.text[r.author.to_u64()..r.email.to_u64() - 1]
+}
+pub fn History.email(h: History, i: u64) -> view str {
+    let r = h.rows[i]
+    h.text[r.email.to_u64()..r.subject.to_u64() - 1]
+}
+pub fn History.subject(h: History, i: u64) -> view str {
+    let r = h.rows[i]
+    h.text[r.subject.to_u64()..r.end.to_u64()]
+}
+
+/// The row of the commit named `sha`, or `NO_ROW`.
+pub fn History.find(h: History, sha: str) -> u32 {
+    let key = sha_key(sha, 0)
+    match h.index.get_view(key) {
+        .Some(r) => {
+            let row: u32 = r
+            if h.sha(row.to_u64()) == sha { row } else { NO_ROW }
+        }
+        .None => NO_ROW
+    }
+}

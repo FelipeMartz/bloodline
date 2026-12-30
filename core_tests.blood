@@ -1,0 +1,132 @@
+namespace bloodline
+
+/// A fake 40-digit object name made of one repeated digit.
+fn id(c: str) -> str {
+    let s = ""
+    for _ in 0..40u64 { s.push(c) }
+    s
+}
+
+fn rec(mut out: str, sha: str, parents: Vec<str>, subject: str) {
+    out.push(id(sha))
+    out.push("\x1f")
+    for i in 0..parents.len() {
+        if i > 0 { out.push(" ") }
+        out.push(id(parents[i]))
+    }
+    out.push("\x1f1700000000\x1fAda\x1fada@example.com\x1f")
+    out.push(subject)
+    out.push("\0")
+}
+
+fn count(h: History, row: u64, kind: EdgeKind) -> u64 {
+    let n: u64 = 0
+    for e in h.edge_at[row].to_u64()..h.edge_at[row + 1].to_u64() { if h.edges[e].kind == kind { n += 1 } }
+    n
+}
+
+test "a straight history stays in one lane" {
+    let t = ""
+    rec(mut t, "3", ["2"], "third")
+    rec(mut t, "2", ["1"], "second")
+    rec(mut t, "1", [], "first")
+    let h = parse_history(move t)
+    assert h.rows.len() == 3 && h.lanes == 1
+    assert h.subject(0) == "third" && h.author(1) == "Ada" && h.email(2) == "ada@example.com"
+    assert h.rows[0].time == 1_700_000_000
+    assert h.parents[0] == 1 && h.parents[1] == 2
+    assert count(h, 0, .Into) == 0 && count(h, 0, .Out) == 1
+    assert count(h, 2, .Into) == 1 && count(h, 2, .Out) == 0
+    assert h.find(id("2")) == 1 && h.find(id("9")) == NO_ROW
+}
+
+test "a merge opens a second lane and closes it at the fork" {
+    let t = ""
+    rec(mut t, "4", ["3", "2"], "merge")
+    rec(mut t, "3", ["1"], "main work")
+    rec(mut t, "2", ["1"], "branch work")
+    rec(mut t, "1", [], "base")
+    let h = parse_history(move t)
+    assert h.lanes == 2
+    assert h.rows[0].lane == 0 && h.rows[1].lane == 0 && h.rows[2].lane == 1 && h.rows[3].lane == 0
+    assert count(h, 0, .Out) == 2
+    assert count(h, 1, .Through) == 1
+    assert h.rows[2].color != h.rows[0].color
+}
+
+test "every line leaving a row enters the next one" {
+    let t = ""
+    rec(mut t, "8", ["6"], "a")
+    rec(mut t, "7", ["5", "4", "3"], "octopus")
+    rec(mut t, "6", ["3"], "b")
+    rec(mut t, "5", ["3"], "c")
+    rec(mut t, "4", ["2"], "d")
+    rec(mut t, "3", ["2"], "e")
+    rec(mut t, "2", [], "root")
+    let h = parse_history(move t)
+    for i in 0..h.rows.len() - 1 {
+        for l in 0..h.lanes {
+            let down = false
+            let up = false
+            for e in h.edge_at[i].to_u64()..h.edge_at[i + 1].to_u64() {
+                let x = h.edges[e]
+                if x.lane.to_u64() == l && x.kind != .Into { down = true }
+            }
+            for e in h.edge_at[i + 1].to_u64()..h.edge_at[i + 2].to_u64() {
+                let x = h.edges[e]
+                if x.lane.to_u64() == l && x.kind != .Out { up = true }
+            }
+            assert down == up
+        }
+    }
+}
+
+test "a parent outside the loaded range has no row" {
+    let t = ""
+    rec(mut t, "2", ["1"], "tip")
+    let h = parse_history(move t)
+    assert h.parents[0] == NO_ROW && h.rows.len() == 1
+    assert parse_history("").rows.len() == 0
+}
+
+test "refs: kinds, tracking and annotated tags" {
+    let t = "refs/heads/main\x1faaa\x1f\x1f*\x1forigin/main\x1fahead 2, behind 13\nrefs/remotes/origin/HEAD\x1faaa\x1f\x1f \x1f\x1f\nrefs/remotes/origin/feat/x\x1fbbb\x1f\x1f \x1f\x1f\nrefs/tags/v1\x1fccc\x1fddd\x1f \x1f\x1f\nrefs/heads/old\x1faaa\x1f\x1f \x1forigin/old\x1fgone\n"
+    let r = parse_refs(t)
+    assert r.len() == 4
+    assert r[0].name == "main" && r[0].head && r[0].ahead == 2 && r[0].behind == 13
+    assert r[1].kind == .Remote && r[1].name == "origin/feat/x"
+    assert r[2].kind == .Tag && r[2].sha == "ddd"
+    assert r[3].gone
+}
+
+test "changed files: adds, renames and binaries" {
+    let t = ":000000 100644 000 aaa A\0new file.txt\0:100644 100644 aaa bbb R090\0old.txt\0now.txt\0:100644 100644 aaa bbb M\0pic.png\0" 
+    let s = "$t${"10\t0\tnew file.txt\0"}${"3\t1\t\0old.txt\0now.txt\0"}${"-\t-\tpic.png\0"}"
+    let f = parse_files(s)
+    assert f.len() == 3
+    assert f[0].path == "new file.txt" && f[0].change == .Added && f[0].adds == 10
+    assert f[1].path == "now.txt" && f[1].old_path == "old.txt" && f[1].change == .Renamed && f[1].dels == 1
+    assert f[2].binary && f[2].change == .Modified
+}
+
+test "status: staged, unstaged, renamed, untracked and conflicts" {
+    let t = "# branch.oid aaa\0# branch.head main\0${"1 MM N... 100644 100644 100644 aaa bbb both sides.txt\0"}${"2 R. N... 100644 100644 100644 aaa bbb R100 to.txt\0from.txt\0"}${"u UU N... 1 2 3 4 a b c clash.txt\0"}? extra.txt\0"
+    let s = parse_status(t)
+    assert s.branch == "main" && !s.detached
+    assert s.staged.len() == 2 && s.unstaged.len() == 3
+    assert s.staged[0].path == "both sides.txt" && s.staged[1].path == "to.txt" && s.staged[1].old_path == "from.txt"
+    assert s.unstaged[1].change == .Conflict && s.unstaged[1].path == "clash.txt"
+    assert s.unstaged[2].change == .Untracked && s.unstaged[2].path == "extra.txt"
+}
+
+test "diff: line numbers, and content that looks like a header" {
+    let d = parse_diff("a.txt", "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -5,3 +5,3 @@ fn x\n same\n--- old\n+++ new\n end\n@@ -20 +20,2 @@\n one\r\n+two\n")
+    assert d.adds == 2 && d.dels == 1 && d.lines.len() == 8
+    assert d.lines[0].kind == .Hunk && d.lines[1].old_no == 5 && d.lines[1].new_no == 5
+    assert d.lines[2].kind == .Del && d.lines[2].old_no == 6
+    assert d.text[d.lines[2].from.to_u64()..d.lines[2].to.to_u64()] == "-- old"
+    assert d.lines[3].kind == .Add && d.lines[3].new_no == 6
+    assert d.text[d.lines[6].from.to_u64()..d.lines[6].to.to_u64()] == "one"
+    assert d.lines[7].new_no == 21
+    assert parse_diff("b", "Binary files a/b and b/b differ\n").binary
+}
