@@ -1,5 +1,5 @@
 /// Plain data shared by the Git worker threads and the window.
-namespace bloodline
+namespace branchfinch
 
 /// One commit. Text lives in `History.text`, so a row is a few integers and never allocates.
 @derive(Copy)

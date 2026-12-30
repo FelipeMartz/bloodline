@@ -1,6 +1,6 @@
 /// What the window shows and how it changes. Nothing here draws or runs Git: `App.on` changes the
 /// state and leaves requests in `outbox`, and `App.receive` takes the workers' answers.
-namespace bloodline
+namespace branchfinch
 
 @derive(Copy, Eq, Show)
 pub enum Pane { Commits, Side, Files, Diff, Pick }
@@ -24,7 +24,10 @@ pub enum Overlay {
     None
     /// The menu of the commit at `row`, or of the ref `item`.
     Menu { row: u32, item: u32, x: f32, y: f32 }
+    Preview
     Branch { row: u32 }
+    Origin
+    Identity
     Palette
     Picker
 }
@@ -41,7 +44,7 @@ pub struct Toast {
 /// One line of the command palette.
 @derive(Copy, Eq, Show)
 pub enum Command {
-    Fetch, Pull, Push, NewBranch, Stash, Pop, OpenRepo, GoHead, Changes, StageAll, Refresh
+    Fetch, Pull, Push, NewBranch, Stash, Pop, OpenRepo, GoHead, Changes, StageAll, Refresh, AddOrigin, Identity
     Ref(u32)
     Commit(u32)
 }
@@ -77,17 +80,22 @@ pub enum Msg {
     Body { change: ui.FieldChange }
     Commit
     Stage { staged: bool, ix: u32 }
+    Hunk { line: u64 }
     StageAll { staged: bool }
     Fetch
     Pull
     Push
     Merge { item: u32 }
+    Strategy { how: Strategy }
+    PreviewPage { start: u64 }
+    ApplyPreview { id: u64, how: Strategy }
     Pick { row: u32 }
     Revert { row: u32 }
     Stash
     Pop
     AskBranch { row: u32 }
     Name { change: ui.FieldChange }
+    Email { change: ui.FieldChange }
     Create
     Palette
     Query { change: ui.FieldChange }
@@ -97,6 +105,7 @@ pub enum Msg {
     Path { change: ui.FieldChange }
     Browse { dir: str }
     OpenTyped
+    Initialize
     OpenRepo { dir: str }
     ToastDone { id: u64 }
 }
@@ -153,7 +162,12 @@ pub struct App {
 
     // Overlays.
     pub overlay: Overlay = .None
+    pub preview: Option<Preview> = .None
+    pub preview_id: u64 = 0
+    pub strategy: Strategy = .Merge
+    pub preview_start: u64 = 0
     pub name: ui.TextField = ui.TextField {}
+    pub email: ui.TextField = ui.TextField {}
     pub query: ui.TextField = ui.TextField {}
     pub commands: Vec<Command> = []
     pub command: u64 = 0
@@ -161,6 +175,7 @@ pub struct App {
     pub folders: Vec<Folder> = []
     pub folder_error: str = ""
     pub browsing: str = ""
+    pub can_init: bool = false
     pub recent: Vec<str> = []
     pub home: str = ""
 
@@ -376,7 +391,12 @@ pub fn repo_name(dir: str) -> str {
 // Opening and loading.
 
 pub fn App.open(mut a: App, dir: str) {
+    if a.running > 0 { a.say("Wait for Git to finish first.", .Bad); return }
     a.ticket += 1
+    a.can_init = false
+    a.follow = false
+    a.browsing = ""
+    a.toast = .None
     a.dir = dir.clone()
     a.snap = Snapshot {}
     a.status = Status {}
@@ -411,7 +431,7 @@ fn App.close_diff(mut a: App) {
 }
 
 fn App.refresh(mut a: App) {
-    if a.dir == "" || a.loading { return }
+    if a.snap.root == "" || a.loading { return }
     a.ask(.Refresh { ticket: a.ticket, dir: a.dir.clone() })
     a.ask(.Status { ticket: a.ticket, dir: a.dir.clone() })
 }
@@ -420,10 +440,15 @@ fn App.refresh(mut a: App) {
 pub fn App.receive(mut a: App, move answer: Answer) {
     match move answer {
         .Handled { n } => a.waiting -= std.num.min(n, a.waiting)
+        .NotRepo { ticket } => if ticket == a.ticket {
+            a.loading = false
+            a.browse(a.dir.clone())
+            a.can_init = true
+        }
         .Failed { ticket, text } => if ticket == a.ticket {
             a.loading = false
-            a.error = move text
             if a.browsing == "" { a.browse(a.home.clone()) }
+            a.error = move text
         }
         .Loaded { ticket, snap } => if ticket == a.ticket { a.loaded(move snap) }
         .Status { ticket, status } => if ticket == a.ticket { a.new_status(move status) }
@@ -434,12 +459,24 @@ pub fn App.receive(mut a: App, move answer: Answer) {
             let max = a.max_scroll(.Diff)
             if a.scrolls[3].at > max { a.scroll_to(.Diff, max, true) }
         }
+        .Compared { ticket, id, plan } => if ticket == a.ticket && id == a.preview_id && a.overlay is .Preview {
+            a.preview = .Some(move plan)
+        }
         .Ran { ticket, ok, text, op } => {
             a.running -= std.num.min(1u64, a.running)
             if ticket != a.ticket { return }
+            if op == "Initializing" {
+                if ok { a.open(a.dir.clone()) } else { a.error = move text }
+                return
+            }
             if !ok || text == NOTHING_NEW { a.follow = false }
             if op == "Committing" {
                 a.committing = false
+                if !ok && (text.contains("identity unknown") || text.contains("user.email")) {
+                    a.toast = .None
+                    a.run_command(.Identity)
+                    return
+                }
                 if ok {
                     a.title.set("")
                     a.body.set("")
@@ -566,7 +603,7 @@ fn App.show_file(mut a: App, ix: u32) {
 fn App.show_work_file(mut a: App, staged: bool, ix: u32, fresh: bool) {
     let .Some(f) = a.work_file(staged, ix) else { return }
     a.file = ix
-    let side: Side = if staged { .Staged } else if f.change is .Untracked { .Untracked } else { .Unstaged }
+    let side: Side = if staged { .Staged } else if f.change is .Untracked || f.change is .Conflict { .Untracked } else { .Unstaged }
     a.show_diff(Target { path: move f.path, old_path: move f.old_path, side: move side }, fresh)
 }
 
@@ -620,17 +657,32 @@ fn holds(text: [u8], from: u64, to: u64, needle: [u8]) -> bool {
 
 /// Every commit whose message, author or name matches, newest first.
 pub fn search(h: History, query: str) -> Vec<u32> {
+    search_limit(h, query, h.rows.len())
+}
+
+/// Palette lookups stop once the visible result slots are full.
+fn search_limit(h: History, query: str, limit: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    let q = query.trim().lower()
-    if q == "" { return out }
+    let raw = query.trim().lower()
+    let author = raw.starts_with("author:")
+    let subject = raw.starts_with("msg:")
+    let hash = raw.starts_with("sha:")
+    let skip: u64 = if author { 7 } else if subject || hash { 4 } else { 0 }
+    let q = raw[skip..].trim()
+    if q == "" || limit == 0 { return out }
     let text: [u8] = h.text
     let needle: [u8] = q
-    let hex = needle.len >= 4 && needle.len <= h.sha_len.to_u64()
+    let hex = !author && !subject && (hash || needle.len >= 4) && needle.len <= h.sha_len.to_u64()
     for i in 0..h.rows.len() {
         let r = h.rows[i]
-        let hit = holds(text, r.author.to_u64(), r.end.to_u64(), needle)
+        let from = if subject { r.subject } else { r.author }
+        let to = if author { r.subject - 1 } else { r.end }
+        let hit = !hash && holds(text, from.to_u64(), to.to_u64(), needle)
         if !hit && hex { hit = holds(text, r.sha.to_u64(), r.sha.to_u64() + needle.len, needle) }
-        if hit { out.push(i.to_u32()) }
+        if hit {
+            out.push(i.to_u32())
+            if out.len() == limit { break }
+        }
     }
     out
 }
@@ -716,8 +768,16 @@ fn App.checkout(mut a: App, item: u32) {
 
 fn App.merge(mut a: App, item: u32) {
     if item.to_u64() >= a.snap.refs.len() { return }
-    let op = Op.merge(a.snap.refs[item.to_u64()])
-    a.run(move op)
+    let .Some(i) = a.head() else { a.say("Check out a branch before merging.", .Bad); return }
+    let target = a.snap.refs[item.to_u64()]
+    if target.head || target.kind is .Stash { return }
+    let tips = Tips { current: a.snap.refs[i].name.clone(), head: a.snap.refs[i].sha.clone(), source: target.full.clone(), other: target.sha.clone() }
+    a.overlay = .Preview
+    a.preview = .None
+    a.preview_id += 1
+    a.strategy = .Merge
+    a.preview_start = 0
+    a.ask(.Compare { ticket: a.ticket, id: a.preview_id, dir: a.dir.clone(), tips: move tips })
 }
 
 /// The commit at `row` and its parent, when it has exactly one: only those can be repeated or undone.
@@ -745,6 +805,8 @@ pub fn App.command_label(a: App, c: Command) -> str {
         .Fetch => "Fetch all remotes"
         .Pull => "Pull"
         .Push => "Push"
+        .AddOrigin => "Add remote origin"
+        .Identity => "Set commit author and email"
         .NewBranch => "Create a branch here"
         .Stash => "Stash every change"
         .Pop => "Restore the newest stash"
@@ -786,7 +848,7 @@ const MAX_COMMANDS: u64 = 9
 fn App.find_commands(mut a: App) {
     let q = a.query.value.trim().lower()
     let found: Vec<(u64, Command)> = []
-    let fixed: [Command; 11] = [.Fetch, .Pull, .Push, .NewBranch, .Stash, .Pop, .Changes, .StageAll, .GoHead, .OpenRepo, .Refresh]
+    let fixed: [Command; 13] = [.Fetch, .Pull, .Push, .NewBranch, .Stash, .Pop, .Changes, .StageAll, .GoHead, .OpenRepo, .Refresh, .AddOrigin, .Identity]
     for c in fixed {
         let n = score(a.command_label(c), q)
         if n > 0 { found.push((n, c)) }
@@ -799,7 +861,7 @@ fn App.find_commands(mut a: App) {
     let out: Vec<Command> = []
     for f in found { if out.len() < MAX_COMMANDS { out.push(f.1) } }
     if q.len >= 3 && out.len() < MAX_COMMANDS {
-        for row in search(a.snap.history, q) { if out.len() < MAX_COMMANDS { out.push(.Commit(row)) } }
+        for row in search_limit(a.snap.history, q, MAX_COMMANDS - out.len()) { out.push(.Commit(row)) }
     }
     a.commands = move out
     a.command = 0
@@ -811,6 +873,17 @@ fn App.run_command(mut a: App, c: Command) {
         .Fetch => a.run(Op.fetch())
         .Pull => a.run(Op.pull())
         .Push => a.push()
+        .AddOrigin => {
+            a.name.set("")
+            a.focus = "name"
+            a.overlay = .Origin
+        }
+        .Identity => {
+            a.name.set("")
+            a.email.set("")
+            a.focus = "name"
+            a.overlay = .Identity
+        }
         .NewBranch => a.ask_branch(if a.row == WORK || a.row == NO_ROW { a.head_row() } else { a.row })
         .Stash => a.stash()
         .Pop => a.pop()
@@ -845,6 +918,9 @@ fn App.ask_branch(mut a: App, row: u32) {
 fn App.stage_all(mut a: App, staged: bool) {
     let list = if staged { a.status.staged.clone() } else { a.status.unstaged.clone() }
     if list.is_empty() { return }
+    for f in list {
+        if f.change is .Conflict { a.say("Review each conflict before staging.", .Bad); return }
+    }
     a.run(if staged { Op.unstage(list) } else { Op.stage(list) })
 }
 
@@ -868,15 +944,20 @@ fn App.commit(mut a: App) {
 fn App.show_picker(mut a: App) {
     a.overlay = .Picker
     a.focus = "path"
-    let from = if a.browsing != "" { a.browsing.clone() } else if a.dir != "" { std.path.parent(a.dir) ?? "" } else { "" }
+    let from = if a.browsing != "" { a.browsing.clone() } else if a.dir != "" { std.path.parent(a.dir) ?? a.home.clone() } else { a.home.clone() }
     a.browse(from)
 }
 
-pub fn App.browse(mut a: App, dir: str) {
+pub fn App.browse(mut a: App, path: str) {
+    // Up from "/" has no parent. Only Windows uses an empty path to list drives.
+    let dir = if path == "" && !(std.os.target() is .Windows) { "/" } else { path.clone() }
+    a.can_init = false
+    a.error = ""
+    a.folders.clear()
     a.browsing = dir.clone()
     a.path.set(dir)
-    a.folder_error = ""
-    if dir != "" { a.ask(.Browse { dir: dir.clone() }) }
+    a.folder_error = "Loading…"
+    a.ask(.Browse { dir: dir.clone() })
 }
 
 fn App.grab(mut a: App, p: Pane, ratio: f32) {
@@ -972,8 +1053,16 @@ pub fn App.on(mut a: App, move msg: Msg) {
         .Title { change } => { let _ = a.title.apply_change(change) }
         .Body { change } => { let _ = a.body.apply_change(change) }
         .Commit => a.commit()
+        .Hunk { line } => if a.can_stage_hunk() && a.running == 0 {
+            let edit = HunkEdit { path: a.target.path.clone(), staged: a.target.side is .Staged, line, expected: a.diff.text.clone() }
+            a.run(Op { busy: "Updating index", done: "Updated", args: [], hunk: .Some(move edit) })
+        }
         .Stage { staged, ix } => {
             if a.work_file(staged, ix) is .Some(f) {
+                if f.change is .Conflict {
+                    a.run(Op { busy: "Checking resolution", done: "Resolved", args: [], resolve: f.path.clone() })
+                    return
+                }
                 let one: Vec<FileChange> = [f.clone()]
                 a.run(if staged { Op.unstage(one) } else { Op.stage(one) })
             }
@@ -986,6 +1075,9 @@ pub fn App.on(mut a: App, move msg: Msg) {
             a.overlay = .None
             a.merge(item)
         }
+        .Strategy { how } => { a.strategy = how; a.preview_start = 0 }
+        .PreviewPage { start } => a.preview_start = start
+        .ApplyPreview { id, how } => a.integrate(id, how)
         .Pick { row } => {
             a.overlay = .None
             if a.single(row) is .Some((sha, parent)) { a.run(Op.pick(sha, parent)) }
@@ -998,7 +1090,23 @@ pub fn App.on(mut a: App, move msg: Msg) {
         .Pop => a.pop()
         .AskBranch { row } => a.ask_branch(row)
         .Name { change } => { let _ = a.name.apply_change(change) }
-        .Create => if a.overlay is .Branch { row } {
+        .Email { change } => { let _ = a.email.apply_change(change) }
+        .Create => if a.overlay is .Identity {
+            if a.valid_author() {
+                a.overlay = .None
+                let author = (a.name.value.trim(), a.email.value.trim())
+                a.name.set("")
+                a.email.set("")
+                a.run(Op { busy: "Saving author", done: "Saved", args: [], author: .Some(move author) })
+            }
+        } else if a.overlay is .Origin {
+            let url = a.name.value.trim()
+            if origin_problem(url) == "" {
+                a.overlay = .None
+                a.name.set("")
+                a.run(Op.origin(url))
+            }
+        } else if a.overlay is .Branch { row } {
             let name = a.name.value.trim()
             if branch_problem(name) == "" && row.to_u64() < a.commit_count() {
                 a.overlay = .None
@@ -1019,7 +1127,15 @@ pub fn App.on(mut a: App, move msg: Msg) {
         }
         .PaletteRun { ix } => if ix < a.commands.len() { a.run_command(a.commands[ix]) }
         .Picker => a.show_picker()
-        .Path { change } => { let _ = a.path.apply_change(change) }
+        .Path { change } => {
+            let _ = a.path.apply_change(change)
+            if a.path.value != a.dir { a.can_init = false }
+        }
+        .Initialize => if a.can_init && a.path.value == a.dir && a.running == 0 {
+            a.can_init = false
+            a.running += 1
+            a.ask(.Initialize { ticket: a.ticket, dir: a.dir.clone() })
+        }
         .Browse { dir } => a.browse(dir)
         .OpenTyped => {
             let dir = a.path.value.trim()

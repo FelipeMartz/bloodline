@@ -1,13 +1,13 @@
-/// Bloodline: a fast, native Git client.
+/// Branchfinch: a fast, native Git client.
 Package {
-    name: "bloodline"
+    name: "branchfinch"
     version: "0.1.0"
-    entry: "bloodline.main"
+    entry: "branchfinch.main"
     toolchain: "0.0.28"
     windows: Windows {
-        icon: "bloodline.ico"
-        product: "Bloodline"
-        description: "Bloodline Git client"
+        icon: "branchfinch.ico"
+        product: "Branchfinch"
+        description: "Branchfinch Git client"
     }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },

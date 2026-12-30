@@ -1,0 +1,50 @@
+/// Persistent state is optional. Never fall back to writing in the working tree.
+namespace branchfinch
+
+fn settings_base(os: std.os.Os) -> str needs { std.sys.Env } {
+    match os {
+        .Windows => std.sys.config_dir_for(.Windows) ?? ""
+        .MacOs => {
+            let .Some(home) = std.sys.home_dir_for(.Posix) else { return "" }
+            std.path.join(home, "Library/Application Support")
+        }
+        .Linux => std.sys.state_dir_for(.Posix) ?? ""
+        .Wasm => ""
+    }
+}
+
+fn save_recent(base: str, list: Vec<str>) needs { std.sys.Fs } {
+    if base == "" { return }
+    let dir = std.path.join(base, "branchfinch")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "recent.txt"), std.text.join(list, "\n"))?
+    } catch { std.sys.IoError { .. } => return } // Keep the in-memory list on read-only hosts.
+}
+
+fn read_recent(base: str) -> Vec<str> needs { std.sys.Fs } {
+    if base == "" { return [] }
+    let path = std.path.join(base, "branchfinch/recent.txt")
+    // Leave the old file intact. An existing Branchfinch list always wins, even if empty.
+    let migrate = try { !std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    let source = if migrate { std.path.join(base, "bloodline/recent.txt") } else { path.clone() }
+    let text = try { std.sys.Fs.read_text(source)? } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let list: Vec<str> = []
+    for line in text.lines() {
+        if line.trim() != "" && !list.contains(line) { list.push(line.clone()) }
+        if list.len() == 8 { break }
+    }
+    if migrate { save_recent(base, list) }
+    list
+}
+
+fn remember(mut list: Vec<str>, dir: str, base: str) needs { std.sys.Fs } {
+    if dir == "" || dir.contains("\n") || dir.contains("\r") { return }
+    let next: Vec<str> = [dir.clone()]
+    for d in list { if d != dir && next.len() < 8 { next.push(d.clone()) } }
+    list = move next
+    save_recent(base, list)
+}

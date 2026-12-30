@@ -1,6 +1,6 @@
 /// Runs Git. Nothing here touches the window: worker threads call these functions and send back
 /// finished data.
-namespace bloodline
+namespace branchfinch
 
 /// Commits loaded before the rest, so the window has something to show at once.
 pub const FIRST_PAGE: u64 = 400
@@ -192,6 +192,9 @@ pub fn diff_of(dir: str, t: Target) -> Diff needs { std.sys.Process } {
 
 /// A command that changes the repository.
 pub struct Op {
+    pub author: Option<(str, str)> = .None
+    pub hunk: Option<HunkEdit> = .None
+    pub resolve: str = ""
     /// Shown while it runs, such as "Fetching".
     pub busy: str
     /// Shown once it worked, such as "Fetched".
@@ -207,6 +210,29 @@ pub struct Op {
     pub theirs: str = ""
     /// Where those changes start from, or "" to let Git find where the two histories split.
     pub base: str = ""
+}
+
+/// Check again in case another program created a repository while the picker was open.
+fn initialize(dir: str) -> Ran needs { std.sys.Process, std.sys.Fs } {
+    let check = run(git(dir, ["rev-parse", "--git-dir"]))
+    if check.ok || is_repo(dir) { return Ran { err: "This folder is already in a repository. Open it again." } }
+    if !check.err.contains("not a git repository") { return check }
+    run(git(dir, ["init", "--quiet", "--initial-branch=main"]))
+}
+
+fn origin_problem(url: str) -> str {
+    if url.contains(" ") || url.contains("\n") || url.contains("\r") || url.contains("\t") { return "Remove spaces and line breaks." }
+    if url.starts_with("https://") && !url.contains("@") && url.len() > 8 { return "" }
+    if url.starts_with("ssh://") && url.len() > 6 && !url.contains(":@") && !url.contains("?") {
+        let host = url[6..].clone().split("/")
+        if host.len() >= 2 && host[0] != "" && (!host[0].contains("@") || !host[0].split("@")[0].contains(":")) { return "" }
+    }
+    if url.starts_with("git@") && url.contains(":") { return "" }
+    "Use HTTPS or git@host:path."
+}
+
+pub fn Op.origin(url: str) -> Op {
+    Op { busy: "Adding origin", done: "Added origin. Use Push to publish your branch.", args: ["remote", "add", "origin", url.clone()] }
 }
 
 pub fn Op.fetch() -> Op { Op { busy: "Fetching", done: "Fetched every remote", args: ["fetch", "--all"], network: true } }
@@ -292,6 +318,19 @@ const NOTHING_NEW: str = "Already up to date"
 
 /// Runs `op` and answers whether it worked and what to tell the reader.
 pub fn perform(dir: str, op: Op) -> (bool, str) needs { std.sys.Process } {
+    if op.author is .Some((name, email)) {
+        let first = run(git(dir, ["config", "--local", "user.name", name.clone()]))
+        if !first.ok { return (false, first.err.clone()) }
+        let second = run(git(dir, ["config", "--local", "user.email", email.clone()]))
+        if !second.ok { return (false, "Name saved, but Git could not save the email.") }
+        return (true, "Author saved for this repository. Review your commit and try again.")
+    }
+    if op.hunk is .Some(edit) { return apply_hunk(dir, edit) }
+    if op.resolve != "" { return mark_resolved(dir, op.resolve) }
+    if !op.args.is_empty() && (op.args[0] == "commit" || op.args[0] == "push" || op.args[0] == "merge" || op.args[0] == "revert" || op.args[0] == "cherry-pick") {
+        let problem = protected_problem(dir)
+        if problem != "" { return (false, problem) }
+    }
     if op.theirs != "" {
         let why = rehearse(dir, op)
         if why != "" { return (false, why) }

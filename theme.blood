@@ -1,9 +1,9 @@
 /// Colours, fonts, sizes and icons.
-namespace bloodline
+namespace branchfinch
 
 fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-const BG: u32 = 0x0D1016
+const BG: u32 = 0x0D1420
 const PANEL: u32 = 0x12161F
 const RAISED: u32 = 0x1A2030
 const HOVER: u32 = 0x1B2130
@@ -11,14 +11,14 @@ const LINE: u32 = 0x212838
 const TEXT: u32 = 0xE8ECF5
 const MUTED: u32 = 0x98A2B7
 const FAINT: u32 = 0x667089
-const ACCENT: u32 = 0xFF4D6D
+const ACCENT: u32 = 0x45E1B2
 const GREEN: u32 = 0x4ADE80
 const RED: u32 = 0xFF6B6B
 const AMBER: u32 = 0xFFB454
 const BLUE: u32 = 0x5CA8FF
 
 /// One colour per lane, chosen to stay apart when lanes run side by side.
-const LANES: [u32; 8] = [0xFF4D6D, 0x3EC7F3, 0xFFB454, 0x57D98A, 0xB18CFF, 0xFF8552, 0x5C94FF, 0xF178D0]
+const LANES: [u32; 8] = [ACCENT, BLUE, 0xFFB454, 0x57D98A, 0xB18CFF, 0xFF8552, 0x5C94FF, 0xF178D0]
 
 /// `color` laid over `back` at `amount`. Alpha blends in linear light, which looks heavier than it reads.
 fn tint(back: u32, color: ui.Color, amount: f32) -> ui.Color { rgb(back).mix_srgb(color, amount) }
@@ -42,34 +42,42 @@ fn sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
 fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
 fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
 fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
-/// Where `main` registers the Windows icon font. Icons are ordinary characters in it.
-const ICON_FACE: u8 = 16
-fn icon(pt: f32) -> ui.Font { ui.Font { size_pt: pt, face: ICON_FACE, explicit_face: true, align: .Center } }
 
-const I_SEARCH: str = "\u{E721}"
-const I_FETCH: str = "\u{E895}"
-const I_PULL: str = "\u{E896}"
-const I_PUSH: str = "\u{E898}"
-const I_FOLDER: str = "\u{E8B7}"
-const I_REPO: str = "\u{E8F1}"
-const I_TAG: str = "\u{E8EC}"
-const I_CLOUD: str = "\u{E753}"
-const I_CHECK: str = "\u{E73E}"
-const I_CLOSE: str = "\u{E711}"
-const I_DOWN: str = "\u{E70D}"
-const I_RIGHT: str = "\u{E76C}"
-const I_UP: str = "\u{E70E}"
-const I_PLUS: str = "\u{E710}"
-const I_MINUS: str = "\u{E738}"
-const I_COPY: str = "\u{E8C8}"
-const I_STASH: str = "\u{E7B8}"
-const I_LAPTOP: str = "\u{E7F8}"
-const I_BRANCH: str = "\u{F003}"
-const I_EDIT: str = "\u{E70F}"
-const I_MERGE: str = "\u{EA3C}"
-const I_UNDO: str = "\u{E7A7}"
-const I_RESTORE: str = "\u{E777}"
-const I_WARN: str = "\u{E7BA}"
+/// Use Unicode symbols with a desktop font that carries arrows and geometric shapes.
+const ICON_FACE: u8 = 16
+fn icon_family() -> str {
+    match std.os.target() {
+        .Windows => "Segoe UI Symbol"
+        .MacOs => "Apple Symbols"
+        _ => "DejaVu Sans"
+    }
+}
+fn icon(pt: f32) -> ui.Font { ui.Font.aligned(pt, ICON_FACE, .Center) }
+
+const I_SEARCH: str = "⚲"
+const I_FETCH: str = "↻"
+const I_PULL: str = "↓"
+const I_PUSH: str = "↑"
+const I_FOLDER: str = "▱"
+const I_REPO: str = "◈"
+const I_TAG: str = "◆"
+const I_CLOUD: str = "☁"
+const I_CHECK: str = "✓"
+const I_CLOSE: str = "×"
+const I_DOWN: str = "▼"
+const I_RIGHT: str = "▶"
+const I_UP: str = "▲"
+const I_PLUS: str = "+"
+const I_MINUS: str = "−"
+const I_COPY: str = "⧉"
+const I_STASH: str = "▤"
+const I_LAPTOP: str = "▣"
+const I_BRANCH: str = "⑂"
+const I_EDIT: str = "✎"
+const I_MERGE: str = "↗"
+const I_UNDO: str = "↶"
+const I_RESTORE: str = "↥"
+const I_WARN: str = "⚠"
 
 /// Draws `text` in the box `x, y, w, h` of the open group, centred vertically.
 fn ink(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {

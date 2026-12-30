@@ -1,0 +1,77 @@
+/// Guarded changes to the index, independent of the window.
+namespace branchfinch
+
+/// Repeatable Git config, e.g. branchfinch.protectedBranch main or release/*.
+fn protected_problem(dir: str) -> str needs { std.sys.Process } {
+    let rules = run(git(dir, ["config", "--get-all", "branchfinch.protectedBranch"]))
+    if rules.code == 1 { return "" }
+    if !rules.ok { return "Could not check local branch protections." }
+    let head = run(git(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]))
+    if !head.ok { return "Check out a branch first." }
+    let branch = head.out.trim()
+    for line in rules.out.lines() {
+        let rule = line.trim()
+        if rule == branch || (rule.ends_with("*") && branch.starts_with(rule[0..rule.len - 1])) {
+            return "Protected branch: ${branch}. Create a topic branch first."
+        }
+    }
+    ""
+}
+
+pub struct HunkEdit {
+    pub path: str
+    pub staged: bool
+    pub line: u64
+    pub expected: str
+}
+
+/// Take the original header and exactly one hunk. Never reconstruct text from display lines.
+fn hunk_patch(d: Diff, line: u64) -> str {
+    if d.truncated || d.binary || line >= d.lines.len() || !(d.lines[line].kind is .Hunk) { return "" }
+    if !d.text.starts_with("diff --git ") || d.text.contains("\ndiff --git ") || d.text.contains("\u{FFFD}") { return "" }
+    let header = d.text[0..d.lines[0].from.to_u64()]
+    if !header.contains("\n--- ") || header.contains("\nold mode ") || header.contains("file mode ") || header.contains("\nrename from ") { return "" }
+    let stop = d.text.len
+    for i in line + 1..d.lines.len() {
+        if d.lines[i].kind is .Hunk { stop = d.lines[i].from.to_u64(); break }
+    }
+    let patch = header.clone()
+    patch.push(d.text[d.lines[line].from.to_u64()..stop])
+    patch
+}
+
+fn apply_hunk(dir: str, edit: HunkEdit) -> (bool, str) needs { std.sys.Process } {
+    let t = Target { path: edit.path.clone(), side: if edit.staged { Side.Staged } else { Side.Unstaged } }
+    let diff = diff_of(dir, t)
+    if diff.text != edit.expected { return (false, "This diff changed. Review the new version first.") }
+    let patch = hunk_patch(diff, edit.line)
+    if patch == "" { return (false, "This change must be staged as a whole file.") }
+    let cmd = git(dir, ["apply", "--cached", "--whitespace=nowarn"])
+    if edit.staged { cmd.args.push("--reverse") }
+    try {
+        let pipe = std.sys.spawn_stdin(cmd)?
+        let wrote = try { pipe.write_all(patch)?; true } catch { std.sys.IoError { .. } => false }
+        let out = pipe.close()?
+        if wrote && out.status is .Code { code } && code == 0 {
+            return (true, if edit.staged { "Hunk unstaged" } else { "Hunk staged" })
+        }
+        (false, "Git could not apply this hunk. Refresh and review the change.")
+    } catch { std.sys.IoError { .. } => (false, "Could not send the change to Git.") }
+}
+
+/// Only stage a reviewed resolution. The working copy is never overwritten.
+fn mark_resolved(dir: str, path: str) -> (bool, str) needs { std.sys.Process } {
+    let entries = run(git(dir, ["ls-files", "-u", "--", path.clone()]))
+    if !entries.ok || entries.out == "" { return (false, "The conflict has changed. Refresh first.") }
+    let check = run(git(dir, ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", path.clone()]))
+    if check.code != 1 || check.out.contains("Binary files ") || !check.out.starts_with("diff --git ") {
+        return (false, "Resolve binary, empty or deleted files with Git.")
+    }
+    for line in check.out.lines() {
+        if line.starts_with("+<<<<<<<") || line.starts_with("+=======") || line.starts_with("+>>>>>>>") {
+            return (false, "Resolve all conflict markers in your editor and save the file first.")
+        }
+    }
+    let r = run(git(dir, ["add", "--", path.clone()]))
+    (r.ok, if r.ok { "Resolution staged" } else { r.err.clone() })
+}

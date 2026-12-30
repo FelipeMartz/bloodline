@@ -1,5 +1,5 @@
 /// The app's logic without a window, then the window's drawing without a screen.
-namespace bloodline
+namespace branchfinch
 
 /// `n` commits in a straight line, newest first, named `a…0`, `a…1` and so on.
 fn sample(n: u64) -> Snapshot {
@@ -56,6 +56,45 @@ test "opening a repository selects the checked-out commit and asks for its files
     assert repo_name("C:\\work\\demo\\") == "demo" && repo_name("C:/work/demo") == "demo"
 }
 
+test "a plain folder stays untouched until explicitly initialized" {
+    let a = App {}
+    a.open("D:/My folder")
+    a.receive(.NotRepo { ticket: a.ticket })
+    assert a.can_init && a.browsing == "D:/My folder" && a.running == 0
+    a.on(.Browse { dir: "" })
+    a.on(.Initialize)
+    assert !a.can_init && a.running == 0
+    a.open("D:/New project")
+    a.receive(.NotRepo { ticket: a.ticket - 1 })
+    assert !a.can_init
+    a.receive(.NotRepo { ticket: a.ticket })
+    a.on(.Initialize)
+    a.on(.Initialize)
+    assert a.running == 1
+    let requests: u64 = 0
+    for q in a.outbox { if q is .Initialize { dir, .. } && dir == "D:/New project" { requests += 1 } }
+    assert requests == 1
+    a.receive(.Ran { ticket: a.ticket, ok: true, text: "", op: "Initializing" })
+    assert a.loading && !a.can_init && a.dir == "D:/New project"
+}
+
+test "add origin validates a URL and never pushes implicitly" {
+    let a = opened(4)
+    a.run_command(.AddOrigin)
+    assert a.overlay is .Origin
+    for bad in ["", "--help", "ext::cmd", "https://token@github.com/project"] {
+        a.name = typed(bad)
+        a.on(.Create)
+        assert a.running == 0
+    }
+    a.name = typed("https://github.com/owner/project.git")
+    a.on(.Create)
+    assert a.running == 1 && a.overlay is .None
+    for q in a.outbox {
+        if q is .Run { op, .. } { assert op.args == ["remote", "add", "origin", "https://github.com/owner/project.git"] }
+    }
+}
+
 test "answers from a repository that was closed are dropped" {
     let a = opened(5)
     let old = a.ticket
@@ -102,6 +141,11 @@ test "search finds messages, authors and commit names, and steps around the matc
     let h = sample(300).history
     assert search(h, "NUMBER 29").len() == 11
     assert search(h, "ana souza").len() == 100
+    assert search(h, "author:Ana").len() == 100
+    assert search(h, "msg:Ana").is_empty()
+    assert search(h, "msg: number 29").len() == 11
+    assert search(h, "sha:${name_of(123)[0..10]}").len() == 1
+    assert search_limit(h, "number", 4) == [0, 1, 2, 3]
     assert search(h, name_of(123)[0..10]).len() == 1
     assert search(h, "   ").is_empty() && search(h, "nothing like this").is_empty()
     let a = opened(300)
@@ -275,7 +319,7 @@ test "every screen draws at every size, and a long history costs no more than a 
             assert drawn(small, w, h) > 3
             assert drawn(big, w, h) > 3
             assert drawn(work, w, h) > 3
-            for o in [Overlay.Palette, Overlay.Picker, Overlay.Branch { row: 3 }, Overlay.Menu { row: 0, item: NO_ITEM, x: w, y: h }, Overlay.Menu { row: NO_ROW, item: 0, x: 0.0, y: 0.0 }] {
+            for o in [Overlay.Palette, Overlay.Picker, Overlay.Identity, Overlay.Origin, Overlay.Branch { row: 3 }, Overlay.Menu { row: 0, item: NO_ITEM, x: w, y: h }, Overlay.Menu { row: NO_ROW, item: 0, x: 0.0, y: 0.0 }] {
                 small.overlay = o
                 small.find_commands()
                 assert drawn(small, w, h) > 3

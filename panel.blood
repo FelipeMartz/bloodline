@@ -1,5 +1,5 @@
 /// The right panel: a commit's details, or the uncommitted files and the commit form.
-namespace bloodline
+namespace branchfinch
 
 fn change_look(c: Change) -> (str, ui.Color) {
     match c {
@@ -179,7 +179,11 @@ fn work_file_line(mut v: ui.View<Msg>, a: App, i: u64, staged: bool, ix: u32) {
     v.row_ix(i, ui.Box { style: st, w: .Fill, h: px(FILE_ROW_H), align: .Center }) { mut v =>
         v.stack("file", ui.Box { w: .Fill, h: .Fill }) { mut v => file_line(mut v, a, 0, f, picked, false) }
         v.on_click(.WorkFile { staged, ix })
-        icon_tap(mut v, "move", if staged { "Unstage this file" } else { "Stage this file" }, if staged { I_MINUS } else { I_PLUS }, 24.0, .Stage { staged, ix })
+        if f.change is .Conflict {
+            icon_tap(mut v, "resolve", "Check for conflict markers and stage resolution", I_CHECK, 24.0, .Stage { staged, ix })
+        } else {
+            icon_tap(mut v, "move", if staged { "Unstage this file" } else { "Stage this file" }, if staged { I_MINUS } else { I_PLUS }, 24.0, .Stage { staged, ix })
+        }
         v.spacer("gap", px(8.0), .Fill)
     }
 }
@@ -199,8 +203,8 @@ fn commit_form(mut v: ui.View<Msg>, a: App) {
         let label = if a.committing { "Committing…" } else if problem != "" { problem } else { "Commit ${plural(a.status.staged.len(), "file", "files")} to ${a.branch_name()}" }
         let w = a.panel_w() - 28.0
         let text = fit(mut v, label, w - 20.0, bold(13.0))
-        tap(mut v, "go", "Commit", w, 34.0, if ready { rgb(ACCENT) } else { rgb(RAISED) }, if ready { rgb(0xFF6882) } else { rgb(RAISED) }, 8.0, .Commit) { mut v =>
-            ink(mut v, text, 0.0, 0.0, w, 34.0, ui.Font { align: .Center, ..bold(13.0) }, rgb(if ready { 0xFFFFFF } else { FAINT }))
+        tap(mut v, "go", "Commit", w, 34.0, if ready { rgb(ACCENT) } else { rgb(RAISED) }, if ready { rgb(0x85F3CA) } else { rgb(RAISED) }, 8.0, .Commit) { mut v =>
+            ink(mut v, text, 0.0, 0.0, w, 34.0, ui.Font { align: .Center, ..bold(13.0) }, rgb(if ready { 0x0D1420 } else { FAINT }))
         }
     }
 }

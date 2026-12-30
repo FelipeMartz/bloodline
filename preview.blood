@@ -1,0 +1,190 @@
+/// A preview pins both tips. Only the worker can apply a freshly checked plan.
+namespace branchfinch
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { Merge, Squash, Rebase }
+
+pub struct Tips {
+    pub current: str
+    pub head: str
+    pub source: str
+    pub other: str
+}
+
+pub struct Trial {
+    pub tree: str = ""
+    pub files: Vec<str> = []
+    pub conflicts: Vec<str> = []
+    pub problem: str = ""
+}
+
+pub struct Preview {
+    pub tips: Tips
+    pub counted: bool = false
+    pub local: u64 = 0
+    pub incoming: u64 = 0
+    pub blocked: str = ""
+    pub join: Trial = Trial {}
+    pub replay: Trial = Trial {}
+}
+
+fn Preview.trial(p: Preview, how: Strategy) -> view Trial {
+    if how is .Rebase { p.replay } else { p.join }
+}
+
+fn Preview.problem(p: Preview, how: Strategy) -> str {
+    let t = p.trial(how)
+    if p.blocked != "" { return p.blocked.clone() }
+    if t.problem != "" { return t.problem.clone() }
+    if !t.conflicts.is_empty() { return "Resolve the conflicting changes before trying again." }
+    if t.tree == "" { return "No result available." }
+    if how is .Squash && t.files.is_empty() { return "There are no changes to stage." }
+    ""
+}
+
+/// Worktrees have separate Git directories, even when they share their object store.
+fn preview_guard(dir: str, tips: Tips) -> str needs { std.sys.Process, std.sys.Fs } {
+    let checks = run_all([
+        git(dir, ["symbolic-ref", "-q", "HEAD"])
+        git(dir, ["rev-parse", "--verify", "HEAD^{commit}"])
+        git(dir, ["rev-parse", "--verify", "${tips.source}^{commit}"])
+        git(dir, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])
+        git(dir, ["rev-parse", "--absolute-git-dir"])
+    ])
+    if !checks[0].ok || checks[0].out.trim() != "refs/heads/${tips.current}" ||
+        !checks[1].ok || checks[1].out.trim() != tips.head ||
+        !checks[2].ok || checks[2].out.trim() != tips.other {
+        return "A branch changed. Refresh and open a new preview."
+    }
+    if !checks[3].ok || !checks[4].ok { return "Could not verify the working tree." }
+    for marker in ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG", "index.lock"] {
+        let path = std.path.join(checks[4].out.trim(), marker)
+        if try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true } {
+            return "Another Git operation is in progress. Finish it first."
+        }
+    }
+    if checks[3].out != "" { return "Working tree has changes. Commit or stash them first, including new files." }
+    ""
+}
+
+/// A conflict tree can include marker text. Never use it as a successful result.
+struct TreeInputs {
+    ours: str
+    theirs: str
+    base: str = ""
+}
+
+fn try_tree(dir: str, inputs: TreeInputs) -> Trial needs { std.sys.Process } {
+    let c = git(dir, ["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z"])
+    if inputs.base != "" { c.args.push("--merge-base=${inputs.base}") }
+    add_args(mut c, [inputs.ours.clone(), inputs.theirs.clone()])
+    let r = run(c)
+    let parts = r.out.split("\0")
+    if parts.len() > 0 && parts[0] != "" {
+        if r.ok { return Trial { tree: parts[0].clone() } }
+        if r.code == 1 {
+            let paths: Vec<str> = []
+            for i in 1..parts.len() { if parts[i] != "" { paths.push(parts[i].clone()) } }
+            if !paths.is_empty() { return Trial { conflicts: move paths } }
+        }
+    }
+    Trial { problem: if r.code == 129 { "This preview needs a newer version of Git." } else { "Git could not calculate this result." } }
+}
+
+/// Diff the resulting tree against the current tip, including deletions and both ends of moves.
+fn changed_paths(dir: str, head: str, mut t: Trial) needs { std.sys.Process } {
+    if t.tree == "" { return }
+    let r = run(git(dir, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", head.clone(), t.tree.clone(), "--"]))
+    if !r.ok { t.problem = "Git could not list the changed files."; t.tree = ""; return }
+    for path in r.out.split("\0") { if path != "" { t.files.push(path.clone()) } }
+}
+
+fn rebase_guard(dir: str, p: Preview) -> str needs { std.sys.Process } {
+    let checks = run_all([
+        git(dir, ["rev-list", "--count", p.tips.head.clone(), "^${p.tips.other}", "--not", "--remotes", "--tags"])
+        git(dir, ["rev-parse", "--is-shallow-repository"])
+        git(dir, ["status", "--porcelain", "--ignored=matching", "--untracked-files=normal"])
+    ])
+    if !checks[0].ok || checks[0].out.trim() != "${p.local}" {
+        return "Rebase requires local commits absent from all remote-tracking branches and tags."
+    }
+    if !checks[1].ok || checks[1].out.trim() != "false" { return "Rebase needs the full history." }
+    // Unlike merge, rebase has no --no-overwrite-ignore flag.
+    if !checks[2].ok || checks[2].out != "" { return "Rebase requires a clean folder, including ignored files." }
+    ""
+}
+
+/// Replay one patch at a time. Each new base is just a Git tree object. No checkout,
+/// temporary ref, index or commit is needed, even when a middle commit conflicts.
+fn replay_tree(dir: str, p: Preview) -> Trial needs { std.sys.Process } {
+    if p.local == 0 { return Trial { problem: "No local commits to replay. Merge can fast-forward." } }
+    if p.local > 40 { return Trial { problem: "Rebase preview supports up to 40 local commits." } }
+    let r = run(git(dir, ["rev-list", "--reverse", "--parents", "${p.tips.other}..${p.tips.head}"]))
+    let steps = r.out.trim().lines()
+    if !r.ok || steps.len() != p.local { return Trial { problem: "Cannot verify the local commits." } }
+    let onto = p.tips.other.clone()
+    for line in steps {
+        let pair = line.split(" ")
+        if pair.len() != 2 { return Trial { problem: "Only linear history can be replayed here." } }
+        let step = try_tree(dir, TreeInputs { ours: onto.clone(), theirs: pair[0].clone(), base: pair[1].clone() })
+        if step.tree == "" {
+            if !step.conflicts.is_empty() { step.problem = "Replay stops at commit ${pair[0][0..8]} with conflicts." }
+            return step
+        }
+        onto = step.tree.clone()
+    }
+    Trial { tree: move onto, problem: rebase_guard(dir, p) }
+}
+
+fn preview_of(dir: str, tips: Tips) -> Preview needs { std.sys.Process, std.sys.Fs } {
+    let p = Preview { tips: tips.clone(), blocked: preview_guard(dir, tips) }
+    let counts = run(git(dir, ["rev-list", "--left-right", "--count", "${tips.head}...${tips.other}"]))
+    let cols = counts.out.trim().split("\t")
+    if !counts.ok || cols.len() != 2 { p.blocked = "Git could not compare these commits."; return p }
+    p.local = std.num.parse_u64(cols[0]) ?? std.u64.MAX
+    p.incoming = std.num.parse_u64(cols[1]) ?? std.u64.MAX
+    if p.local == std.u64.MAX || p.incoming == std.u64.MAX { p.blocked = "Invalid commit counts."; return p }
+    p.counted = true
+    if p.incoming == 0 {
+        if p.blocked == "" { p.blocked = "Already up to date." }
+        return p
+    }
+    p.join = try_tree(dir, TreeInputs { ours: tips.head.clone(), theirs: tips.other.clone() })
+    changed_paths(dir, tips.head, mut p.join)
+    p.replay = replay_tree(dir, p)
+    changed_paths(dir, tips.head, mut p.replay)
+    p
+}
+
+fn apply_preview(dir: str, tips: Tips, how: Strategy, tree: str) -> (bool, str)
+    needs { std.sys.Process, std.sys.Fs }
+{
+    let p = preview_of(dir, tips)
+    let why = p.problem(how)
+    if why != "" { return (false, why) }
+    if p.trial(how).tree != tree { return (false, "The result changed. Open a new preview.") }
+    let protected = protected_problem(dir)
+    if protected != "" { return (false, protected) }
+    let again = preview_guard(dir, tips)
+    if again != "" { return (false, again) }
+    let op = Op { busy: "Merging", done: "Merged ${tips.source}", args: ["merge", "--no-autostash", "--no-overwrite-ignore", "--ff", "--no-squash", "--commit", "--no-edit", "-s", "ort", "-m", "Merge ${tips.source}", tips.other.clone()] }
+    if how is .Squash {
+        op.args = ["merge", "--no-autostash", "--no-overwrite-ignore", "--ff", "--squash", "--no-commit", "-s", "ort", tips.other.clone()]
+        op.done = "Squash staged. Review and commit the changes."
+    }
+    if how is .Rebase {
+        let backup = "branchfinch/backup-${tips.head[0..12]}"
+        let saved = run(git(dir, ["branch", "--no-track", backup.clone(), tips.head.clone()]))
+        if !saved.ok { return (false, "Could not create ${backup}. Rebase cancelled.") }
+        let final_check = preview_guard(dir, tips)
+        if final_check != "" { return (false, "${final_check} Backup saved on ${backup}.") }
+        let shared = rebase_guard(dir, p)
+        if shared != "" { return (false, "${shared} Backup saved on ${backup}.") }
+        op.args = ["rebase", "--merge", "--no-autostash", "--no-update-refs", "--no-rebase-merges", "--no-fork-point", "--reapply-cherry-picks", "--empty=keep", tips.other.clone()]
+        op.done = "Rebased. Original tip saved on ${backup}."
+        let (ok, message) = perform(dir, op)
+        if !ok { return (false, "Rebase stopped. Backup ${backup}. ${message}") }
+        return (true, message)
+    }
+    perform(dir, op)
+}

@@ -1,9 +1,9 @@
 /// Runs real Git commands in repositories made for the test under the temporary folder.
-namespace bloodline
+namespace branchfinch
 
 /// A new, empty repository that no user setting reaches.
 fn scratch(name: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let dir = std.path.join(std.sys.temp_dir(), "bloodline-${name}-${std.sys.Clock.now()}")
+    let dir = std.path.join(std.sys.temp_dir(), "branchfinch-${name}-${std.sys.Clock.now()}")
     std.sys.Fs.make_dir_all(dir)?
     assert run(git(dir, ["init", "--quiet", "--initial-branch=main"])).ok
     for (k, v) in [("user.name", "Test Person"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("core.hooksPath", "none")] {
@@ -24,6 +24,21 @@ fn does(dir: str, op: Op) -> bool needs { std.sys.Process } {
 
 fn state(dir: str) -> Status needs { std.sys.Process } {
     match status_of(dir) { .Ok(s) => s, .Err(_) => Status {} }
+}
+
+test "initializing a folder keeps its files and never nests a repository" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.temp_dir(), "branchfinch folder ñ-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+        put(dir, "sub/file.txt", "keep me")?
+        assert initialize(dir).ok
+        assert state(dir).branch == "main" && state(dir).staged.is_empty()
+        assert !initialize(dir).ok
+        let sub = std.path.join(dir, "sub")
+        assert !initialize(sub).ok && !is_repo(sub)
+        assert std.sys.Fs.read_text(std.path.join(sub, "file.txt"))? == "keep me"
+    }
 }
 
 test "stage, unstage and commit files with awkward names" {
@@ -115,7 +130,8 @@ test "branches are created, switched and followed, and a dirty file is never ove
 
         // A remote: publish, fetch, follow, and pull only forward.
         assert run(git(dir, ["init", "--quiet", "--bare", hub.clone()])).ok
-        assert run(git(dir, ["remote", "add", "origin", hub.clone()])).ok
+        assert does(dir, Op.origin(hub))
+        assert !does(dir, Op.origin("https://example.com/other.git"))
         assert does(dir, Op.push("origin"))
         assert run(git(dir, ["push", "--quiet", "origin", "topic/a:refs/heads/topic/b"])).ok
         assert does(dir, Op.fetch())
@@ -227,6 +243,13 @@ test "a stash holds new files and survives a restore that can't work" {
         assert !std.sys.Fs.exists(std.path.join(dir, "fresh.txt"))?
         // A hook sees the settings it would see in a terminal.
         put(dir, "hooks/pre-commit", "#!/bin/sh\necho \"[$$GIT_LITERAL_PATHSPECS]\" > hook.txt\n")?
+        // On POSIX Git skips hooks without the executable bit.
+        if !(std.os.target() is .Windows) {
+            let chmod = std.sys.command("chmod")
+            chmod.cwd = dir.clone()
+            chmod.args = ["u+x", "hooks/pre-commit"]
+            assert run(chmod).ok
+        }
         assert run(git(dir, ["config", "core.hooksPath", "hooks"])).ok
         put(dir, ".git/info/exclude", "hook*\n")?
         let head = save(dir, "a.txt", "three\n")?

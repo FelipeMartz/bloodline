@@ -1,5 +1,5 @@
 /// Parsers for Git's machine-readable output.
-namespace bloodline
+namespace branchfinch
 
 const FS: u8 = '\x1f'
 

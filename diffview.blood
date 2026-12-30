@@ -1,5 +1,5 @@
 /// The file comparison under the commit list.
-namespace bloodline
+namespace branchfinch
 
 const DIFF_BG: u32 = 0x0F131B
 
@@ -59,6 +59,12 @@ fn diff_view(mut v: ui.View<Msg>, a: App, w: f32) {
     }
 }
 
+fn App.can_stage_hunk(a: App) -> bool {
+    if a.row != WORK || !a.diff_ready || a.diff.truncated || a.diff.path != a.target.path { return false }
+    let .Some(f) = a.work_file(a.target.side is .Staged, a.file) else { return false }
+    f.path == a.target.path && f.change is .Modified && a.target.old_path == ""
+}
+
 fn diff_line(mut v: ui.View<Msg>, a: App, i: u64, w: f32, cell: f32, gutter: f32) {
     let l = a.diff.lines[i]
     let raw = a.diff.text[l.from.to_u64()..l.to.to_u64()].clone()
@@ -72,7 +78,16 @@ fn diff_line(mut v: ui.View<Msg>, a: App, i: u64, w: f32, cell: f32, gutter: f32
         let right = ui.Font { align: .Right, ..mono(11.0) }
         let no = if l.kind is .Context { rgb(FAINT).with_alpha(0.8) } else { side.with_alpha(0.75) }
         if l.kind is .Hunk || l.kind is .Note {
-            ink(mut v, fit(mut v, plain(raw), w - 32.0, f), 16.0, 0.0, w - 24.0, LINE_H, f, if l.kind is .Hunk { rgb(BLUE).with_alpha(0.85) } else { rgb(MUTED) })
+            let edit = l.kind is .Hunk && a.can_stage_hunk()
+            let room = w - (if edit { 150.0 } else { 32.0 })
+            ink(mut v, fit(mut v, plain(raw), room, f), 16.0, 0.0, room, LINE_H, f, if l.kind is .Hunk { rgb(BLUE).with_alpha(0.85) } else { rgb(MUTED) })
+            if edit {
+                let label = if a.target.side is .Staged { "Unstage hunk" } else { "Stage hunk" }
+                v.space()
+                tap(mut v, "hunk", label, 110.0, LINE_H, rgb(RAISED), rgb(LINE), 4.0, .Hunk { line: i }) { mut v =>
+                    ink(mut v, label, 0.0, 0.0, 110.0, LINE_H, ui.Font { align: .Center, ..bold(11.5) }, rgb(ACCENT))
+                }
+            }
             return
         }
         if !(l.kind is .Context) { fill(mut v, 0.0, 0.0, 3.0, LINE_H, 0.0, side) }

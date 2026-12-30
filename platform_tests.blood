@@ -1,0 +1,57 @@
+namespace branchfinch
+
+test "settings use the desktop's own directory" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/me"), ("XDG_STATE_HOME", "/state"), ("APPDATA", "C:/Roaming")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert settings_base(.Linux) == "/state"
+        assert settings_base(.MacOs) == "/home/me/Library/Application Support"
+        assert settings_base(.Windows) == "C:/Roaming"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("XDG_STATE_HOME", "relative")])?) } {
+        assert settings_base(.Linux) == "/h/.local/state"
+    }
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        assert settings_base(std.os.target()) == ""
+        let recent: Vec<str> = []
+        remember(mut recent, "/repo", "")
+        assert recent.len() == 1 && !std.sys.Fs.exists("branchfinch")?
+    }
+}
+
+test "recent folders migrate once without changing Bloodline's file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state/bloodline")?
+        let old = "/state/bloodline/recent.txt"
+        let current = "/state/branchfinch/recent.txt"
+        let contents = "/one\r\n/two words ñ\r\n\r\n/one\r\n"
+        std.sys.write_text(old, contents)?
+        let list = read_recent("/state")
+        assert list.len() == 2 && list[1] == "/two words ñ"
+        assert std.sys.Fs.read_text(current)? == "/one\n/two words ñ"
+        remember(mut list, "/two words ñ", "/state")
+        assert read_recent("/state")[0] == "/two words ñ" && list.len() == 2
+        for i in 0..10 { remember(mut list, "/repo-$i", "/state") }
+        assert list.len() == 8 && list[7] == "/repo-2"
+        remember(mut list, "/a\n/b", "/state")
+        assert read_recent("/state")[0] == "/repo-9"
+        assert std.sys.Fs.read_text(old)? == contents
+        std.sys.write_text(current, "")?
+        assert read_recent("/state").is_empty()
+    }
+}
+
+test "pick bypasses both the working repository and recent list" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".git")?
+        let a = App { home: "/home/me", recent: ["/last"] }
+        launch(mut a, ["--pick"])
+        assert a.browsing == a.home && a.dir == "" && !a.loading
+        a.on(.Browse { dir: "" })
+        if std.os.target() is .Windows { assert a.browsing == "" }
+        else { assert a.browsing == "/" && a.path.value == "/" }
+        launch(mut a, [])
+        assert a.dir == "."
+        launch(mut a, ["/explicit path"])
+        assert a.dir == "/explicit path"
+    }
+}

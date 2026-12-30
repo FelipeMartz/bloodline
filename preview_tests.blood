@@ -1,0 +1,114 @@
+namespace branchfinch
+
+test "preview waits for explicit approval and ignores stale results and duplicate clicks" {
+    provide { ui.WindowHost } {
+        let a = opened(8)
+        a.outbox.clear()
+        a.on(.Merge { item: 1 })
+        assert a.overlay is .Preview && a.running == 0
+        assert a.outbox.len() == 1 && a.outbox[0] is .Compare { .. }
+        let plan = Preview {
+            tips: Tips { current: "main", head: name_of(0), source: "refs/heads/topic/deep", other: name_of(4) }
+            counted: true, local: 2, incoming: 1
+            join: Trial { tree: "tree", files: ["added", "other"] }
+            replay: Trial { conflicts: ["file"] }
+        }
+        let old = a.preview_id
+        a.on(.Close)
+        a.on(.Merge { item: 1 })
+        a.receive(.Compared { ticket: a.ticket, id: old, plan: plan.clone() })
+        assert a.preview is .None && drawn(a, 640.0, 420.0) > 3
+        let id = a.preview_id
+        a.receive(.Compared { ticket: a.ticket, id, plan: move plan })
+        a.outbox.clear()
+        a.on(.Strategy { how: .Rebase })
+        assert drawn(a, 640.0, 420.0) > 3
+        a.on(.ApplyPreview { id, how: .Rebase })
+        a.on(.Strategy { how: .Squash })
+        assert drawn(a, 1360.0, 860.0) > 3
+        a.on(.ApplyPreview { id: old, how: .Squash })
+        assert a.outbox.is_empty()
+        a.on(.ApplyPreview { id, how: .Squash })
+        a.on(.ApplyPreview { id, how: .Squash })
+        assert a.running == 1 && a.outbox.len() == 1 && a.outbox[0] is .Integrate { .. }
+    }
+}
+
+test "preview replays each local commit, checks sharing and saves a backup" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("replay")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let base = save(dir, "base", "base\n")?
+        assert does(dir, Op.branch("side", base))
+        let other = save(dir, "from side", "incoming\n")?
+        assert does(dir, Op.switch_to("main"))
+        let first = save(dir, "local", "first\n")?
+        let head = save(dir, "local", "second\n")?
+        let tips = Tips { current: "main", head: head.clone(), source: "refs/heads/side", other: other.clone() }
+        let p = preview_of(dir, tips)
+        assert p.local == 2 && p.incoming == 1
+        assert p.problem(.Merge) == "" && p.problem(.Rebase) == ""
+        assert p.replay.files.len() == 1 && p.replay.files[0] == "from side"
+        assert p.replay.tree == p.join.tree && state(dir).head == head
+        assert run(git(dir, ["update-ref", "refs/remotes/origin/shared", first.clone()])).ok
+        assert !apply_preview(dir, tips, .Rebase, p.replay.tree).0
+        assert run(git(dir, ["update-ref", "-d", "refs/remotes/origin/shared"])).ok
+        assert apply_preview(dir, tips, .Rebase, p.replay.tree).0
+        assert run(git(dir, ["rev-parse", "HEAD~2"])).out.trim() == other
+        assert run(git(dir, ["rev-parse", "HEAD^{tree}"])).out.trim() == p.replay.tree
+        assert run(git(dir, ["rev-parse", "refs/heads/branchfinch/backup-${head[0..12]}"])).out.trim() == head
+    }
+}
+
+test "preview distinguishes a mid-replay conflict from a clean final merge" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("clash")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let base = save(dir, "file", "base\n")?
+        assert does(dir, Op.branch("side", base))
+        let other = save(dir, "file", "side\n")?
+        assert does(dir, Op.switch_to("main"))
+        let mine = save(dir, "file", "mine\n")?
+        let tips = Tips { current: "main", head: mine.clone(), source: "refs/heads/side", other: other.clone() }
+        let clash = preview_of(dir, tips)
+        assert clash.join.conflicts.len() == 1 && clash.join.conflicts[0] == "file"
+        assert !apply_preview(dir, tips, .Merge, clash.join.tree).0
+        tips.head = save(dir, "file", "base\n")?
+        let p = preview_of(dir, tips)
+        assert p.problem(.Merge) == "" && p.replay.conflicts.len() == 1
+        assert state(dir).head == tips.head && state(dir).staged.is_empty()
+        assert apply_preview(dir, tips, .Merge, p.join.tree).0
+        assert run(git(dir, ["rev-parse", "HEAD^{tree}"])).out.trim() == p.join.tree
+    }
+}
+
+test "preview refuses dirty folders, stale targets and switched branches before squash" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("squash")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let head = save(dir, "file", "base\n")?
+        assert does(dir, Op.branch("side", head))
+        let other = save(dir, "added", "side\n")?
+        assert does(dir, Op.switch_to("main"))
+        let tips = Tips { current: "main", head: head.clone(), source: "refs/heads/side", other: other.clone() }
+        let p = preview_of(dir, tips)
+        assert p.problem(.Squash) == "" && p.local == 0
+        assert run(git(dir, ["config", "branchfinch.protectedBranch", "main"])).ok
+        assert !apply_preview(dir, tips, .Squash, p.join.tree).0
+        assert run(git(dir, ["config", "--unset", "branchfinch.protectedBranch"])).ok
+        assert does(dir, Op.branch("other", head))
+        assert !apply_preview(dir, tips, .Squash, p.join.tree).0
+        assert does(dir, Op.switch_to("main"))
+        assert run(git(dir, ["update-ref", "refs/heads/side", head.clone()])).ok
+        assert !apply_preview(dir, tips, .Squash, p.join.tree).0
+        assert run(git(dir, ["update-ref", "refs/heads/side", other.clone()])).ok
+        put(dir, "added", "untracked\n")?
+        assert !apply_preview(dir, tips, .Squash, p.join.tree).0
+        assert std.sys.Fs.read_text(std.path.join(dir, "added"))? == "untracked\n"
+        assert does(dir, Op.stash())
+        assert apply_preview(dir, tips, .Squash, p.join.tree).0
+        assert state(dir).head == head && state(dir).staged.len() == 1
+        let staged = preview_of(dir, tips)
+        assert staged.problem(.Merge) != "" && staged.join.tree == p.join.tree
+    }
+}

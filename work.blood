@@ -1,16 +1,19 @@
 /// The worker threads. Each one owns a queue; the window only sends requests and picks up answers,
 /// so it never waits for Git.
-namespace bloodline
+namespace branchfinch
 
 pub enum Ask {
     /// The first page, then the whole history.
     Load { ticket: u64, dir: str }
+    Initialize { ticket: u64, dir: str }
     /// Loads again only when a branch, tag or remote moved.
     Refresh { ticket: u64, dir: str }
     Status { ticket: u64, dir: str }
     Files { ticket: u64, dir: str, sha: str, parent: str }
     Diff { ticket: u64, dir: str, target: Target }
     Run { ticket: u64, dir: str, op: Op }
+    Compare { ticket: u64, id: u64, dir: str, tips: Tips }
+    Integrate { ticket: u64, dir: str, tips: Tips, how: Strategy, tree: str }
     /// The folders inside `dir`, for the repository picker.
     Browse { dir: str }
 }
@@ -19,12 +22,14 @@ pub enum Answer {
     /// A worker is done with `n` requests, whether or not each one had an answer.
     Handled { n: u64 }
     Failed { ticket: u64, text: str }
+    NotRepo { ticket: u64 }
     Loaded { ticket: u64, snap: Snapshot }
     Status { ticket: u64, status: Status }
     Files { ticket: u64, detail: Detail }
     Diff { ticket: u64, diff: Diff }
     /// `op` is the command's `busy` name.
     Ran { ticket: u64, ok: bool, text: str, op: str }
+    Compared { ticket: u64, id: u64, plan: Preview }
     Folders { dir: str, items: Vec<Folder>, error: str }
 }
 
@@ -88,6 +93,9 @@ pub fn Workers.send(w: Workers, move ask: Ask) {
         .Files { .. } => 2
         .Diff { .. } => 2
         .Run { .. } => 3
+        .Compare { .. } => 3
+        .Integrate { .. } => 3
+        .Initialize { .. } => 3
     }
     let sent = match to {
         0 => w.history.send(move ask)
@@ -108,6 +116,9 @@ fn replaces(a: Ask, later: Ask) -> bool {
         .Files { .. } => later is .Files { .. }
         .Diff { .. } => later is .Diff { .. } || later is .Files { .. }
         .Run { .. } => false
+        .Compare { .. } => later is .Compare { .. }
+        .Integrate { .. } => false
+        .Initialize { .. } => false
     }
 }
 
@@ -135,6 +146,10 @@ fn reply(out: std.sync.Sink<Answer>, move a: Answer) { let _ = out.send(move a) 
 
 fn answer(ask: Ask, out: std.sync.Sink<Answer>, mut seen: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     match ask {
+        .Initialize { ticket, dir } => {
+            let result = initialize(dir)
+            reply(out, .Ran { ticket, ok: result.ok, text: result.err.clone(), op: "Initializing" })
+        }
         .Load { ticket, dir } => load(out, ticket, dir, mut seen, true)
         .Refresh { ticket, dir } => {
             let r = run(refs_cmd(dir))
@@ -149,6 +164,11 @@ fn answer(ask: Ask, out: std.sync.Sink<Answer>, mut seen: str) needs { std.sys.P
         .Run { ticket, dir, op } => {
             let (ok, text) = perform(dir, op)
             reply(out, .Ran { ticket, ok, text, op: op.busy.clone() })
+        }
+        .Compare { ticket, id, dir, tips } => reply(out, .Compared { ticket, id, plan: preview_of(dir, tips) })
+        .Integrate { ticket, dir, tips, how, tree } => {
+            let (ok, text) = apply_preview(dir, tips, how, tree)
+            reply(out, .Ran { ticket, ok, text, op: "Integrating" })
         }
         .Browse { dir } => reply(out, folders_of(dir))
     }
@@ -166,7 +186,10 @@ fn load(out: std.sync.Sink<Answer>, ticket: u64, dir: str, mut seen: str, paged:
     let first = run_all([git(dir, ["rev-parse", "--show-toplevel"]), refs_cmd(dir), log_cmd(dir, !paged, true)])
     if !first[0].ok || !first[1].ok {
         let why = if first[0].err != "" { first[0].err.clone() } else { first[1].err.clone() }
-        if why.contains("not a git repository") { why = "${repo_name(dir)} isn't a Git repository." }
+        if !first[0].ok && why.contains("not a git repository") && !is_repo(dir) {
+            reply(out, .NotRepo { ticket })
+            return
+        }
         if why.contains("must be run in a work tree") { why = "${repo_name(dir)} is a bare repository. Open a clone of it instead." }
         reply(out, .Failed { ticket, text: move why })
         return
@@ -196,9 +219,20 @@ fn send_snapshot(out: std.sync.Sink<Answer>, ticket: u64, root: str, refs: str, 
 
 fn folders_of(dir: str) -> Answer needs { std.sys.Fs } {
     let items: Vec<Folder> = []
+    // Probe drive roots only when the user asks for This PC, off the UI thread.
+    if dir == "" {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        for i in 0..letters.len() {
+            let root = "${letters[i..i + 1]}:/"
+            if try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false } {
+                items.push(Folder { name: root.clone(), path: root.clone() })
+            }
+        }
+        return .Folders { dir: "", items: move items, error: "" }
+    }
     try {
         for e in std.sys.Fs.list(dir)? {
-            if e.hidden || e.name.starts_with(".") || e.name.starts_with("$") { continue }
+            if e.hidden || e.name == ".git" || e.name.starts_with("$") { continue }
             if !(e.kind is .Dir) { continue }
             let path = std.path.join(dir, e.name)
             let repo = is_repo(path)

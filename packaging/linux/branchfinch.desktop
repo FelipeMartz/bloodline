@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Branchfinch
+Comment=Browse repositories and manage Git branches
+Icon=branchfinch
+Exec=branchfinch %f
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=Git;Repository;Branch;
+Actions=Pick;
+
+[Desktop Action Pick]
+Name=Open a folder
+Exec=branchfinch --pick

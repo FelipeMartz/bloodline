@@ -1,0 +1,36 @@
+namespace branchfinch
+
+fn App.valid_author(a: App) -> bool {
+    let name = a.name.value.trim()
+    let email = a.email.value.trim()
+    for s in [name.clone(), email.clone()] {
+        if s == "" || s.starts_with("-") || s.contains("<") || s.contains(">") || s.contains("\n") || s.contains("\r") { return false }
+    }
+    let parts = email.split("@")
+    parts.len() == 2 && parts[0] != "" && parts[1] != "" && !email.contains(" ")
+}
+
+fn identity_dialog(mut v: ui.View<Msg>, a: App) {
+    veil(mut v, 0.6)
+    v.col("new", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.space()
+        let look = v.lookup_style(card_style(mut v))
+        let st = v.style(ui.Style { pad: ui.Insets.all(22.0), ..look })
+        v.col("card", ui.Box { style: st, w: px(500.0), h: .Hug, gap: 14.0 }) { mut v =>
+            v.text("title", "Who is making these commits?", v.style(ui.Style { font: bold(17.0), color: .Some(rgb(TEXT)) }))
+            let hint = v.style(ui.Style { font: sans(13.0), color: .Some(rgb(MUTED)) })
+            v.text_box("note", "Git saves this identity in this repository only. Anyone with access to your commits can see the email. You can use a GitHub noreply address.", .Fill, .Hug, hint)
+            let name = field_style(mut v, BG, a.name.value == "")
+            let email = field_style(mut v, BG, a.email.value == "")
+            v.text_field("name", "Author name", a.name, ui.FieldSpec { h: px(36.0), style: name }) { move change => .Name { change } }
+            v.text_field("email", "Commit email", a.email, ui.FieldSpec { h: px(36.0), style: email }) { move change => .Email { change } }
+            v.on_key(.Enter, ui.Mods {}, .Create)
+            v.row("buttons", ui.Box { w: .Fill, h: px(34.0), gap: 8.0 }) { mut v =>
+                v.space()
+                text_tap(mut v, "cancel", "Cancel", false, true, .Close)
+                text_tap(mut v, "save", "Save for this repository", true, a.valid_author(), .Create)
+            }
+        }
+        v.space()
+    }
+}

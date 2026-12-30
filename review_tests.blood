@@ -1,0 +1,76 @@
+namespace branchfinch
+
+test "commit identity is local and never retries a failed commit automatically" {
+    let a = opened(1)
+    a.receive(.Ran { ticket: a.ticket, ok: false, op: "Committing", text: "Author identity unknown" })
+    assert a.overlay is .Identity && !a.valid_author()
+    a.name = typed("Example")
+    a.email = typed("example@example.com")
+    a.on(.Create)
+    assert a.running == 1 && a.overlay is .None
+    assert origin_problem("ssh://git@git.example.org:2222/team/repo").is_empty()
+    assert origin_problem("ssh://user:password@example.org/project") != ""
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("author")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for q in a.outbox { if q is .Run { op, .. } { assert op.author.is_some() && does(dir, op) } }
+        assert run(git(dir, ["config", "--local", "user.name"])).out.trim() == "Example"
+        assert run(git(dir, ["config", "--local", "user.email"])).out.trim() == "example@example.com"
+    }
+}
+
+test "stage one hunk, reject a stale version and unstage without rewriting the file" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("hunks")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let gap = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+        let path = "a [test].txt"
+        let _ = save(dir, path, "before\n${gap}last\n")?
+        let changed = "after\n${gap}final\n"
+        put(dir, path, changed)?
+        let d = diff_of(dir, Target { path: path.clone() })
+        let edit = HunkEdit { path: path.clone(), line: 0, staged: false, expected: d.text.clone() }
+        assert apply_hunk(dir, edit).0
+        assert !apply_hunk(dir, edit).0
+        assert run(git(dir, ["show", ":a [test].txt"])).out == "after\n${gap}last\n"
+        let cached = diff_of(dir, Target { path: path.clone(), side: .Staged })
+        assert apply_hunk(dir, HunkEdit { path: path.clone(), line: 0, staged: true, expected: cached.text.clone() }).0
+        assert state(dir).staged.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(dir, path))? == changed
+    }
+}
+
+test "a protected branch refuses a commit or push and still permits a topic branch" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("guard")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let base = save(dir, "example", "original\n")?
+        assert run(git(dir, ["config", "--add", "branchfinch.protectedBranch", "main"])).ok
+        assert run(git(dir, ["config", "--add", "branchfinch.protectedBranch", "release/*"])).ok
+        put(dir, "example", "staged\n")?
+        assert does(dir, Op.stage(state(dir).unstaged))
+        assert !does(dir, Op.commit("blocked"))
+        assert perform(dir, Op.push("origin")).1.contains("Protected")
+        assert does(dir, Op.branch("release/test", base)) && !does(dir, Op.commit("blocked"))
+        assert does(dir, Op.branch("topic", base)) && does(dir, Op.commit("allowed"))
+    }
+}
+
+test "conflict markers must be removed before staging a resolution" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = scratch("resolve")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let base = save(dir, "test", "a\n")?
+        assert does(dir, Op.branch("topic", base))
+        let _ = save(dir, "test", "b\n")?
+        assert does(dir, Op.switch_to("main"))
+        let _ = save(dir, "test", "c\n")?
+        assert !run(git(dir, ["merge", "topic"])).ok
+        assert !mark_resolved(dir, "test").0
+        assert !run(git(dir, ["ls-files", "-u"])).out.is_empty()
+        put(dir, "test", "b and c\n")?
+        assert mark_resolved(dir, "test").0
+        assert run(git(dir, ["ls-files", "-u"])).out.is_empty()
+        assert run(git(dir, ["show", ":test"])).out == "b and c\n"
+    }
+}

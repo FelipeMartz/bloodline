@@ -1,5 +1,5 @@
 /// Lays commits out in lanes: one column per line of history.
-namespace bloodline
+namespace branchfinch
 
 /// Lane colors repeat after this many.
 pub const LANE_COLORS: u8 = 8

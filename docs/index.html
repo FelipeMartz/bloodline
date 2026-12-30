@@ -3,11 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bloodline Git client</title>
-<meta name="claude:search" content="Product page for Bloodline, a native desktop Git client for Windows written in Blood. Shows screenshots, measured load times, an interactive demo of its merge rehearsal, shortcuts, limits and build steps. Tagline: Entirely Hallucinated, as an AI wrote it. Coral-red and near-black design with thick branch lines. Also known as a Git GUI, commit graph viewer or GitKraken alternative.">
+<title>Branchfinch Git client</title>
+<meta name="description" content="Branchfinch is a native Git client written in Blood. Preview merge, squash and rebase, stage individual hunks and search large histories.">
+<link rel="icon" href="img/finch.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
 <style>
-:root{color-scheme:light dark;--red:#ff4d6d;--ink:#0d1016;--cyan:#3ec7f3;--bg:light-dark(#fff,#161b26);--fg:light-dark(#0d1016,#e8ecf5);--soft:light-dark(#525b6e,#a3adc2);--line:light-dark(#d9dde6,#2c3447);--key:light-dark(#eef0f5,#222a3a)}
+:root{color-scheme:light dark;--mint:#45e1b2;--ink:#0d1420;--cyan:#3ec7f3;--bg:light-dark(#fff,#161b26);--fg:light-dark(#0d1420,#e8ecf5);--soft:light-dark(#525b6e,#a3adc2);--line:light-dark(#d9dde6,#2c3447);--key:light-dark(#eef0f5,#222a3a)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 html{scroll-behavior:smooth;scroll-padding-top:24px}
@@ -17,13 +18,13 @@ h1{font-size:clamp(34px,4.3vw,52px)}h2{font-size:clamp(28px,3.2vw,42px)}h3{font-
 p{margin:0;max-width:62ch}a{color:inherit}img{max-width:100%;height:auto;display:block}
 code,pre,kbd{font-family:"Cascadia Mono",Consolas,ui-monospace,monospace}
 .band{padding:clamp(48px,7vw,96px) max(5vw,16px)}.in{max-width:1240px;margin:auto}
-.hero{background:var(--red);color:var(--ink);position:relative;overflow:hidden;padding-top:20px}
+.hero{background:var(--mint);color:var(--ink);position:relative;overflow:hidden;padding-top:20px}
 nav{display:flex;align-items:center;gap:6px 24px;flex-wrap:wrap;font-weight:600}
 nav a{text-decoration:none;padding:10px 0}nav a:hover{text-decoration:underline;text-underline-offset:4px}
 nav .brand{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800;font-stretch:115%;margin-right:auto}
 .top{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,8fr);gap:48px;align-items:center;margin-top:clamp(32px,5vw,64px);position:relative}
 .top p{font-size:19px;margin:20px 0 28px;font-weight:500}
-.shot{border-radius:10px;box-shadow:0 0 0 1px #0d1016,0 24px 60px #5a0a1e80}
+.shot{border-radius:10px;box-shadow:0 0 0 1px #0d1420,0 24px 60px #0f554580}
 .top .made{font-size:17px;font-weight:700;margin:22px 0 0}.made a{display:inline-block;padding:10px 0;text-underline-offset:4px}
 .top .shot{width:1100px;max-width:none}
 .lanes{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
@@ -52,7 +53,7 @@ ul{padding:0;margin:0;list-style:none}.cols{display:grid;grid-template-columns:r
 .cols li{padding:12px 0;border-top:1px solid var(--line)}
 .keys li{display:flex;justify-content:space-between;gap:16px;align-items:center}
 kbd{background:var(--key);border-radius:5px;padding:3px 8px;font-size:14px;white-space:nowrap}
-.red{background:var(--red);color:var(--ink)}
+.mint{background:var(--mint);color:var(--ink)}
 .code{position:relative;background:var(--ink);color:#e8ecf5;border-radius:10px}.code pre{margin:0;padding:22px 20px;overflow-x:auto;font-size:15px;line-height:1.7}
 .code button{position:absolute;right:10px;top:10px;min-height:44px;padding:0 14px;border:0;border-radius:7px;background:#2a3448;color:#fff;font:600 14px Archivo,"Segoe UI",sans-serif;cursor:pointer}
 footer{background:var(--ink);color:#a3adc2;padding:28px max(5vw,16px);font-size:15px}
@@ -65,22 +66,23 @@ footer{background:var(--ink);color:#a3adc2;padding:28px max(5vw,16px);font-size:
 <body>
 <header class="hero band">
   <svg class="lanes" viewBox="0 0 1440 800" preserveAspectRatio="xMinYMax slice" fill="none" stroke-width="18" aria-hidden="true">
-    <path d="M22 -20V820" stroke="#0d1016"/><path d="M520 820V730Q520 690 480 690H62Q22 690 22 650" stroke="#fff"/>
-    <circle cx="22" cy="640" r="20" fill="#ff4d6d" stroke="#0d1016" stroke-width="12"/>
+    <path d="M22 -20V820" stroke="#0d1420"/><path d="M520 820V730Q520 690 480 690H62Q22 690 22 650" stroke="#fff"/>
+    <circle cx="22" cy="640" r="20" fill="#45e1b2" stroke="#0d1420" stroke-width="12"/>
   </svg>
   <div class="in">
     <nav aria-label="Main">
-      <a class="brand" href="#top" id="top"><svg width="30" height="34" viewBox="0 0 26 30" fill="none" stroke-width="3" aria-hidden="true"><path d="M8 5V25" stroke="#0d1016"/><path d="M19 8Q19 17 8 18" stroke="#fff"/><g fill="#0d1016"><circle cx="8" cy="6" r="4"/><circle cx="8" cy="24" r="4"/></g><circle cx="19" cy="7" r="4" fill="#fff"/></svg>Bloodline</a>
+      <a class="brand" href="#top" id="top"><img src="img/finch.png" width="40" height="40" alt="">Branchfinch</a>
       <a href="#speed">Speed</a><a href="#merge">Merging</a><a href="#features">Features</a><a href="#limits">Limits</a><a href="#build">Build</a><a href="https://github.com/FelipeMartz/bloodline">GitHub</a>
     </nav>
     <div class="top">
       <div>
-        <h1>A native Git client that keeps up with huge repositories</h1>
-        <p>Read history, review changes, commit, branch and merge in one 2.5 MB Windows program. No browser engine inside, no account, and nothing sent anywhere except by Git itself. Fully written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
-        <div class="row"><a class="btn on" href="https://github.com/FelipeMartz/bloodline">Get it on GitHub</a><a class="btn" href="#merge">Try a merge</a></div>
+        <h1>See what happens before you merge</h1>
+        <p>Compare merge, squash and rebase. Stage one change at a time. Search thousands of commits in a native Git client that uses your existing Git setup. Fully written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
+        <div class="row"><a class="btn on" href="https://github.com/FelipeMartz/bloodline/releases/latest/download/Branchfinch-Setup-x64.exe">Download for Windows</a><a class="btn" href="#merge">Try a merge</a></div>
+        <p style="font-size:15px;margin:14px 0">Windows x64 &middot; Unsigned installer &middot; Requires <a href="https://git-scm.com/downloads/win">Git 2.40+</a><br><a href="https://github.com/FelipeMartz/bloodline/blob/main/docs/platforms.md">Build on macOS or Linux</a> &middot; <a href="https://github.com/FelipeMartz/bloodline/blob/main/docs/teams.md">Team setup</a></p>
         <p class="made"><a href="#who">Entirely Hallucinated</a></p>
       </div>
-      <img class="shot" src="img/main.png" width="1424" height="892" alt="Bloodline showing a commit graph with coloured branches, a sidebar of branches and tags, and the details of the selected commit">
+      <img class="shot" src="img/main.png" width="1424" height="892" alt="Branchfinch showing a commit graph with coloured branches, a sidebar of branches and tags, and the details of the selected commit">
     </div>
   </div>
 </header>
@@ -96,14 +98,14 @@ footer{background:var(--ink);color:#a3adc2;padding:28px max(5vw,16px);font-size:
     <div><dt>of processor time over 10 seconds of idling</dt><dd>0 ms</dd></div>
     <div><dt>of memory with all 86,839 commits open</dt><dd>195 MB</dd></div>
   </dl>
-  <p class="soft" style="font-size:15px">Release build on one Windows 11 PC, December 2026. Load times are the middle of four runs. Your computer and disk will give other numbers. Other Git clients were not measured.</p>
+  <p class="soft" style="font-size:15px">Earlier build under the Bloodline name on one Windows 11 PC, December 2026. Load times are the middle of four runs. Your computer and disk will give other numbers. Other Git clients were not measured.</p>
 </div></section>
 
 <section class="band" id="merge"><div class="in two">
   <div>
-    <h2>It rehearses a merge before touching your files</h2>
-    <p style="margin:18px 0">Bloodline first joins the two sides in memory. If they fit, it merges. If they would conflict, it stops, names the files, and leaves your branch and folder exactly as they were.</p>
-    <p class="soft">Cherry-picks, reverts and restoring a stash get the same rehearsal. Try both branches here.</p>
+    <h2>Try two branches here</h2>
+    <p style="margin:18px 0">In this demo, one branch adds a feature and the other edits the same line as main. Pick either branch to see which one will merge cleanly.</p>
+    <p class="soft">In the app, right-click a branch and choose Preview merge to see the files involved before you decide.</p>
   </div>
   <div class="demo">
     <div class="g" id="graph"></div>
@@ -113,9 +115,10 @@ footer{background:var(--ink);color:#a3adc2;padding:28px max(5vw,16px);font-size:
 </div></section>
 
 <section class="band dark" id="features"><div class="in feat">
-  <div class="two"><div><h2>See the exact characters that changed</h2><p class="soft">Changed lines are paired up and only the part that differs is marked. Stage or unstage each file with one click and commit from the same panel.</p></div><img src="img/diff.png" width="815" height="370" loading="lazy" alt="A comparison where 1000 became 500, with only the differing digits highlighted"></div>
-  <div class="two"><div><h2>Search without losing your place</h2><p class="soft">Matches stay bright, the rest of the history dims around them, and marks beside the scrollbar show where the others are. It looks through messages, authors, emails and commit names.</p></div><img src="img/search.png" width="815" height="515" loading="lazy" alt="Search results for rebase in the Git repository, with matching commits bright and orange marks along the scrollbar"></div>
-  <div class="two"><div><h2>Go anywhere from the keyboard</h2><p class="soft">Press <kbd>Ctrl P</kbd> and type a few letters of a branch, tag, commit message or command.</p></div><img src="img/palette.png" width="815" height="530" loading="lazy" alt="The command palette with pas typed, listing the feature/passes branch and two commits"></div>
+  <div class="two"><div><h2>Three strategies, one preview</h2><p class="soft">See which files would conflict. Merge keeps both histories, squash stages the combined change, and rebase replays eligible local commits with a backup branch.</p></div><img src="img/compare.png" width="710" height="424" loading="lazy" alt="Branchfinch finds a conflict in src/theme.css with all three strategies"></div>
+  <div class="two"><div><h2>See the exact characters that changed</h2><p class="soft">Changed lines are paired up and only the part that differs is marked. Use Stage hunk on the blue header to include just that block in your next commit.</p></div><img src="img/diff.png" width="815" height="370" loading="lazy" alt="A comparison where 1000 became 500, with only the differing digits highlighted"></div>
+  <div class="two"><div><h2>Search without losing your place</h2><p class="soft">Narrow your search with <code>author:</code>, <code>msg:</code> or <code>sha:</code>. Matching commits stay bright and marks beside the scrollbar show where to look.</p></div><img src="img/search.png" width="815" height="515" loading="lazy" alt="Search results for author Ana in a sample repository"></div>
+
 </div></section>
 
 <section class="band" id="limits"><div class="in">
@@ -124,35 +127,35 @@ footer{background:var(--ink);color:#a3adc2;padding:28px max(5vw,16px);font-size:
     <div><h3>Works today</h3><ul>
       <li>Commit graph with branches, remotes, tags and pending changes</li>
       <li>Fetch, push, and pull when the branch can simply move forward</li>
-      <li>Create, check out and merge branches; cherry-pick and revert</li>
+      <li>Create branches, compare integrations, cherry-pick and revert</li>
       <li>Stage files, commit, stash and restore, new files included</li>
       <li>Runs your own Git, so your sign-in, hooks and settings still apply</li></ul></div>
     <div><h3>Not in version 0.1</h3><ul>
-      <li>A conflict editor: start that merge in a terminal and resolve it in your code editor</li>
-      <li>Rebase, blame, file history, and staging single lines</li>
+      <li>An inline conflict editor. Save your edits externally and use the checkmark to stage a resolution</li>
+      <li>Interactive rebase, blame, file history and staging single lines</li>
       <li>Force-push, hard reset and discarding changes, left out on purpose because they lose work</li>
-      <li>macOS and Linux: it has only been run on Windows 11</li></ul></div>
+      <li>Prebuilt Mac and Linux packages. Source builds are experimental</li></ul></div>
   </div>
   <h3 style="margin:56px 0 14px">Keyboard</h3>
   <div class="cols keys" id="keys"></div>
 </div></section>
 
-<section class="band red" id="build"><div class="in two">
+<section class="band mint" id="build"><div class="in two">
   <div>
-    <h2>Build it in under a minute</h2>
-    <p style="margin-top:18px">The app and its tests are fully written in Blood: 4,300 lines, and none in any other language.</p>
+    <h2>Build from source</h2>
+    <p style="margin-top:18px">The app and its tests are fully written in Blood. To use the Windows installer, download it above, then choose a folder in Start &rarr; Branchfinch.</p>
     <p style="margin:18px 0">You need Git 2.40 or newer, <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a> and LLVM 16 or newer. Blood’s Windows support is still experimental; its <a href="https://github.com/anomalyco/blood/blob/main/docs/windows-bootstrap.md">Windows guide</a> covers the setup.</p>
     <p>Run these in the project folder, then pass any repository to the program.</p>
   </div>
-  <div class="code"><button id="copy" type="button">Copy</button><pre id="cmd">blood test core_tests.blood app_tests.blood git_tests.blood
-blood build bloodline.main -o bloodline.exe
-./bloodline.exe C:/path/to/your/repo</pre></div>
+  <div class="code"><button id="copy" type="button">Copy</button><pre id="cmd">blood check
+blood build branchfinch.main -o branchfinch.exe
+./branchfinch.exe C:/path/to/your/repo</pre></div>
 </div></section>
-<footer id="who"><div class="in">Bloodline 0.1.0 is a project by <a href="https://github.com/FelipeMartz">FelipeMartz</a>. Claude, Anthropic’s AI, wrote all of it, including this page. Not affiliated with Anthropic, GitKraken, GitHub or the Git project. Branches and people in the pictures are samples, except the public history of Git itself.</div></footer>
+<footer id="who"><div class="in">Branchfinch 0.1.0 is a project by <a href="https://github.com/FelipeMartz">FelipeMartz</a>. Built with AI by Claude and Codex. Not affiliated with Anthropic, GitKraken, GitHub or the Git project. The screenshots use sample repositories.</div></footer>
 
 <script>
 {
-const $=i=>document.getElementById(i), col=['#ff4d6d','#3ec7f3','#ffb454'], H=44, X=l=>26+l*26;
+const $=i=>document.getElementById(i), col=['#45e1b2','#3ec7f3','#ffb454'], H=44, X=l=>26+l*26;
 const base=[
  {id:'ink',l:2,b:'feature/light-ink',m:'Use pure white ink',p:['theme']},
  {id:'passes',l:1,b:'feature/passes',m:'Ignore passes below ten degrees',p:['epoch']},
@@ -163,11 +166,11 @@ const draw=(list,bad)=>{
  const at=Object.fromEntries(list.map((c,i)=>[c.id,i])), y=i=>i*H+H/2; let s='';
  for(const c of list)for(const p of c.p){const d=list[at[p]],a=X(c.l),b=X(d.l),t=y(at[c.id]),e=y(at[p]);
   s+=`<path d="${a===b?`M${a} ${t}V${e}`:b>a?`M${a} ${t}H${b-10}Q${b} ${t} ${b} ${t+10}V${e}`:`M${a} ${t}V${e-10}Q${a} ${e} ${a-10} ${e}H${b}`}" stroke="${col[Math.max(c.l,d.l)]}"/>`}
- for(const c of list)s+=`<circle cx="${X(c.l)}" cy="${y(at[c.id])}" r="8" fill="${c.id==='merge'?col[0]:'#0d1016'}" stroke="${bad===c.id?'#fff':col[c.l]}" ${bad===c.id?'stroke-dasharray="4 3"':''}/>`;
- $('graph').innerHTML=`<svg width="100" height="${list.length*H}" fill="none" stroke-width="3" aria-hidden="true">${s}</svg>`+list.map(c=>`<div class="c">${c.b?`<em style="background:${c.b==='main'?col[0]:'#26304a'};color:${c.b==='main'?'#0d1016':col[c.l]}">${c.b}</em>`:''}<span>${c.m}</span></div>`).join('')};
+ for(const c of list)s+=`<circle cx="${X(c.l)}" cy="${y(at[c.id])}" r="8" fill="${c.id==='merge'?col[0]:'#0d1420'}" stroke="${bad===c.id?'#fff':col[c.l]}" ${bad===c.id?'stroke-dasharray="4 3"':''}/>`;
+ $('graph').innerHTML=`<svg width="100" height="${list.length*H}" fill="none" stroke-width="3" aria-hidden="true">${s}</svg>`+list.map(c=>`<div class="c">${c.b?`<em style="background:${c.b==='main'?col[0]:'#26304a'};color:${c.b==='main'?'#0d1420':col[c.l]}">${c.b}</em>`:''}<span>${c.m}</span></div>`).join('')};
 let merged=false;
 const joined=()=>[{id:'merge',l:0,b:'main',m:'Merge branch ‘feature/passes’',p:['main','passes']},...base.map(c=>c.id==='main'?{...c,b:''}:c)];
-$('m-passes').onclick=()=>{$('say').textContent=merged?'Already up to date.':'Rehearsed in memory: no conflicts. Merged feature/passes into main.';merged=true;draw(joined())};
+$('m-passes').onclick=()=>{$('say').textContent=merged?'Already up to date.':'No conflicts found. Merged feature/passes into main.';merged=true;draw(joined())};
 $('m-ink').onclick=()=>{draw(merged?joined():base,'ink');$('say').textContent='Stopped before changing anything: 1 file would conflict (src/theme.css).'};
 $('m-reset').onclick=()=>{merged=false;draw(base);$('say').textContent='You are on main. Pick a branch to merge into it. This is a sample history.'};
 draw(base);

@@ -1,5 +1,5 @@
 /// Menus, dialogs, the command palette and the repository picker.
-namespace bloodline
+namespace branchfinch
 
 fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style {
@@ -19,12 +19,15 @@ fn overlays(mut v: ui.View<Msg>, a: App) {
     match a.overlay {
         .None => {}
         .Menu { row, item, x, y } => menu(mut v, a, row, item, x, y)
-        .Branch { row } => branch_dialog(mut v, a, row)
+        .Branch { row } => name_dialog(mut v, a, row)
+        .Origin => name_dialog(mut v, a, NO_ROW)
+        .Identity => identity_dialog(mut v, a)
         .Palette => palette(mut v, a)
+        .Preview => preview_dialog(mut v, a)
         .Picker => {
             veil(mut v, 0.6)
             v.col("pick", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-                v.spacer("top", .Fill, px(90.0))
+                v.spacer("top", .Fill, px(if a.h < 550.0 { 18.0 } else { 90.0 }))
                 let st = card_style(mut v)
                 v.col("card", ui.Box { style: st, w: px(640.0), h: .Hug }) { mut v => picker(mut v, a) }
             }
@@ -43,7 +46,7 @@ fn menu(mut v: ui.View<Msg>, a: App, row: u32, item: u32, x: f32, y: f32) {
         let stash = a.snap.refs[k].kind is .Stash
         if stash { entries.push((I_RESTORE, "Restore the newest stash", Msg.Pop)) } else if !a.snap.refs[k].head {
             entries.push((I_CHECK, "Check out ${a.snap.refs[k].name}", Msg.Checkout { item }))
-            entries.push((I_MERGE, "Merge into ${a.branch_name()}", Msg.Merge { item }))
+            entries.push((I_MERGE, "Preview merge into ${a.branch_name()}", Msg.Merge { item }))
         }
         entries.push((I_COPY, "Copy name", Msg.Copy { text: a.snap.refs[k].name.clone() }))
     }
@@ -56,7 +59,9 @@ fn menu(mut v: ui.View<Msg>, a: App, row: u32, item: u32, x: f32, y: f32) {
             }
             if from < to && at != a.head_row() {
                 let k = a.snap.marks[from].1
-                entries.push((I_MERGE, "Merge ${a.snap.refs[k.to_u64()].name} into ${a.branch_name()}", Msg.Merge { item: k }))
+                if !(a.snap.refs[k.to_u64()].kind is .Stash) {
+                    entries.push((I_MERGE, "Preview merge of ${a.snap.refs[k.to_u64()].name}", Msg.Merge { item: k }))
+                }
             }
         }
         let ix = at.to_u64()
@@ -93,8 +98,9 @@ fn menu(mut v: ui.View<Msg>, a: App, row: u32, item: u32, x: f32, y: f32) {
     }
 }
 
-fn branch_dialog(mut v: ui.View<Msg>, a: App, row: u32) {
-    if row.to_u64() >= a.commit_count() { return }
+fn name_dialog(mut v: ui.View<Msg>, a: App, row: u32) {
+    let remote = a.overlay is .Origin
+    if !remote && row.to_u64() >= a.commit_count() { return }
     veil(mut v, 0.6)
     v.col("new", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
         v.spacer("top", .Fill, px(150.0))
@@ -103,20 +109,20 @@ fn branch_dialog(mut v: ui.View<Msg>, a: App, row: u32) {
         v.col("card", ui.Box { style: st, w: px(460.0), h: .Hug, gap: 14.0 }) { mut v =>
             let title = v.style(ui.Style { font: bold(16.0), color: .Some(rgb(TEXT)) })
             let muted = v.style(ui.Style { font: sans(12.5), color: .Some(rgb(MUTED)) })
-            v.text("title", "Create a branch", title)
-            let from = fit(mut v, "${a.snap.history.sha(row.to_u64())[0..7]}  ${a.snap.history.subject(row.to_u64())}", 415.0, sans(12.5))
+            v.text("title", if remote { "Add remote origin" } else { "Create a branch" }, title)
+            let from = if remote { "Paste a repository URL. This won't upload any files." } else { fit(mut v, "${a.snap.history.sha(row.to_u64())[0..7]}  ${a.snap.history.subject(row.to_u64())}", 415.0, sans(12.5)) }
             v.text("from", from, muted)
             let field = field_style(mut v, BG, a.name.value == "")
-            v.text_field("name", "Branch name", a.name, ui.FieldSpec { h: px(36.0), font: .Some(sans(14.0)), style: field }) { move change => .Name { change } }
+            v.text_field("name", if remote { "https://github.com/owner/project.git" } else { "Branch name" }, a.name, ui.FieldSpec { h: px(36.0), font: .Some(sans(14.0)), style: field }) { move change => .Name { change } }
             v.on_key(.Enter, ui.Mods {}, .Create)
             v.on_key(.Escape, ui.Mods {}, .Close)
-            let problem = branch_problem(a.name.value.trim())
+            let problem = if remote { origin_problem(a.name.value.trim()) } else { branch_problem(a.name.value.trim()) }
             v.row("foot", ui.Box { w: .Fill, h: px(34.0), gap: 8.0, align: .Center }) { mut v =>
                 let warn = v.style(ui.Style { font: sans(12.0), color: .Some(rgb(RED)) })
                 if a.name.value != "" && problem != "" { v.text("why", problem, warn) }
                 v.space()
                 text_tap(mut v, "cancel", "Cancel", false, true, .Close)
-                text_tap(mut v, "create", "Create and check out", true, problem == "", .Create)
+                text_tap(mut v, "create", if remote { "Add origin" } else { "Create and check out" }, true, problem == "", .Create)
             }
         }
     }
@@ -125,14 +131,16 @@ fn branch_dialog(mut v: ui.View<Msg>, a: App, row: u32) {
 fn text_tap(mut v: ui.View<Msg>, key: str, label: str, main: bool, on: bool, move msg: Msg) {
     let w = v.measure_text(label, bold(12.5)) + 30.0
     let bg = if main && on { rgb(ACCENT) } else { rgb(0x222A3B) }
-    let hover = if main && on { rgb(0xFF6882) } else { rgb(0x2B3448) }
+    let hover = if main && on { rgb(0x85F3CA) } else { rgb(0x2B3448) }
     tap(mut v, key, label, w, 32.0, bg, hover, 8.0, move msg) { mut v =>
-        ink(mut v, label, 0.0, 0.0, w, 32.0, ui.Font { align: .Center, ..bold(12.5) }, if main && on { rgb(0xFFFFFF) } else if on { rgb(TEXT) } else { rgb(FAINT) })
+        ink(mut v, label, 0.0, 0.0, w, 32.0, ui.Font { align: .Center, ..bold(12.5) }, if main && on { rgb(0x0D1420) } else if on { rgb(TEXT) } else { rgb(FAINT) })
     }
 }
 
 fn command_look(a: App, c: Command) -> (str, str) {
     match c {
+        .AddOrigin => (I_CLOUD, "")
+        .Identity => (I_EDIT, "")
         .Fetch => (I_FETCH, ""), .Pull => (I_PULL, ""), .Push => (I_PUSH, ""), .NewBranch => (I_PLUS, "Ctrl+B"), .Stash => (I_STASH, ""), .Pop => (I_RESTORE, ""), .OpenRepo => (I_FOLDER, "Ctrl+O")
         .GoHead => (I_LAPTOP, "Ctrl+H"), .Changes => (I_EDIT, ""), .StageAll => (I_CHECK, ""), .Refresh => (I_FETCH, "F5")
         .Ref(i) => match a.snap.refs[i.to_u64()].kind {
@@ -185,13 +193,19 @@ fn picker(mut v: ui.View<Msg>, a: App) {
     let st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
     v.col("in", ui.Box { style: st, w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
         let title = v.style(ui.Style { font: bold(16.0), color: .Some(rgb(TEXT)) })
-        v.text("title", "Open a repository", title)
-        if !a.recent.is_empty() {
+        v.row("heading", ui.Box { w: .Fill, h: px(32.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", if a.can_init { "This folder has no Git repository" } else { "Open a folder" }, title)
+            v.space()
+            if a.can_init { text_tap(mut v, "init", "Create Git repository here", true, true, .Initialize) }
+            else { text_tap(mut v, "home", "Home", false, true, .Browse { dir: a.home.clone() }) }
+            if std.os.target() is .Windows { text_tap(mut v, "pc", "This PC", false, true, .Browse { dir: "" }) }
+        }
+        if !a.recent.is_empty() && a.h >= 550.0 {
             let small = v.style(ui.Style { font: bold(10.5), color: .Some(rgb(FAINT)) })
             v.text("recent", "RECENT", small)
             v.row("recents", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 for i in 0..std.num.min(a.recent.len(), 4) {
-                    let name = fit(mut v, repo_name(a.recent[i]), 110.0, medium(12.5))
+                    let name = fit(mut v, repo_name(a.recent[i]), 102.0, medium(12.5))
                     let w = v.measure_text(name, medium(12.5)) + 40.0
                     tap(mut v, "r${i}", a.recent[i], w, 32.0, rgb(0x222A3B), rgb(0x2B3448), 8.0, .OpenRepo { dir: a.recent[i].clone() }) { mut v =>
                         ink(mut v, I_REPO, 8.0, 0.0, 18.0, 32.0, icon(11.5), rgb(ACCENT))
@@ -201,7 +215,7 @@ fn picker(mut v: ui.View<Msg>, a: App) {
             }
         }
         v.row("where", ui.Box { w: .Fill, h: px(36.0), gap: 8.0, align: .Center }) { mut v =>
-            icon_tap(mut v, "up", "Go up one folder", I_UP, 34.0, .Browse { dir: std.path.parent(a.browsing) ?? a.browsing.clone() })
+            icon_tap(mut v, "up", "Go up one folder", I_UP, 34.0, .Browse { dir: std.path.parent(a.browsing) ?? "" })
             let field = field_style(mut v, BG, a.path.value == "")
             v.text_field("path", "Folder path", a.path, ui.FieldSpec { h: px(34.0), font: .Some(mono(12.5)), style: field }) { move change => .Path { change } }
             v.on_key(.Enter, ui.Mods {}, .OpenTyped)

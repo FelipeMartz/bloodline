@@ -1,0 +1,106 @@
+namespace branchfinch
+
+fn App.integrate(mut a: App, id: u64, how: Strategy) {
+    if !(a.overlay is .Preview) || id != a.preview_id || how != a.strategy || a.running > 0 { return }
+    let .Some(p) = a.preview else { return }
+    if p.problem(how) != "" { return }
+    let request = Ask.Integrate { ticket: a.ticket, dir: a.dir.clone(), tips: p.tips.clone(), how, tree: p.trial(how).tree.clone() }
+    a.overlay = .None
+    a.preview = .None
+    a.running += 1
+    a.follow = !(how is .Squash)
+    a.say("Checking the preview again…", .Busy)
+    a.ask(move request)
+}
+
+fn preview_dialog(mut v: ui.View<Msg>, a: App) {
+    veil(mut v, 0.6)
+    let w = std.num.clamp(a.w - 64.0, 300.0, 620.0)
+    v.col("compare", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.space()
+        let look = v.lookup_style(card_style(mut v))
+        let st = v.style(ui.Style { pad: ui.Insets.all(18.0), ..look })
+        v.col("card", ui.Box { style: st, w: px(w + 36.0), h: .Hug, gap: 10.0 }) { mut v =>
+            let title = v.style(ui.Style { font: bold(17.0), color: .Some(rgb(TEXT)) })
+            v.row("title", ui.Box { w: .Fill, h: px(28.0), gap: 12.0, align: .Center }) { mut v =>
+                v.text("heading", "Merge preview", title)
+                if a.preview is .None { ui.kit.spinner(mut v, "spin", 14.0, rgb(ACCENT)) }
+                v.space()
+                icon_tap(mut v, "close", "Close preview", I_CLOSE, 26.0, .Close)
+            }
+            if a.preview is .Some(p) { preview_details(mut v, a, p, w) }
+            else { v.text("pending", "Comparing committed changes…", title) }
+        }
+        v.space()
+    }
+}
+
+fn preview_details(mut v: ui.View<Msg>, a: App, p: Preview, w: f32) {
+    let how = a.strategy
+    let trial = p.trial(how)
+    let small = v.style(ui.Style { font: sans(12.5), color: .Some(rgb(MUTED)) })
+    let side = (w - 12.0) / 2.0
+    v.row("tips", ui.Box { w: .Fill, h: px(44.0), gap: 12.0 }) { mut v =>
+        for (label, name, count) in [("Current", p.tips.current.clone(), p.local), ("Selected", p.tips.source.clone(), p.incoming)] {
+            v.stack(label, ui.Box { w: px(side), h: px(44.0) }) { mut v =>
+                let display = fit(mut v, name, side, mono(13.0))
+                let caption = if p.counted { "${label}  /  ${plural(count, "unique commit", "unique commits")}" } else { label.clone() }
+                ink(mut v, caption, 0.0, 0.0, side, 19.0, sans(11.5), rgb(MUTED))
+                ink(mut v, display, 0.0, 19.0, side, 23.0, mono(13.0), rgb(TEXT))
+            }
+        }
+    }
+    v.row("choices", ui.Box { w: .Fill, h: px(54.0), gap: 6.0 }) { mut v =>
+        for (choice, label) in [(Strategy.Merge, "Merge"), (Strategy.Squash, "Squash"), (Strategy.Rebase, "Rebase")] {
+            let t = p.trial(choice)
+            let active = how == choice
+            let width = (w - 12.0) / 3.0
+            let clash = !t.conflicts.is_empty()
+            let summary = if clash { plural(t.conflicts.len(), "conflict", "conflicts") } else if t.tree == "" { "Unavailable" } else { plural(t.files.len(), "file", "files") }
+            let bg = if active { tint(PANEL, rgb(ACCENT), 0.15) } else { rgb(RAISED) }
+            tap(mut v, label, label, width, 54.0, bg, rgb(HOVER), 8.0, .Strategy { how: choice }) { mut v =>
+                ink(mut v, label, 10.0, 5.0, width - 16.0, 22.0, bold(13.5), rgb(if active { ACCENT } else { TEXT }))
+                ink(mut v, summary, 10.0, 27.0, width - 16.0, 20.0, sans(12.0), rgb(if clash { RED } else { MUTED }))
+                if active { fill(mut v, 8.0, 52.0, width - 16.0, 2.0, 1.0, rgb(ACCENT)) }
+            }
+        }
+    }
+    let (explain, action) = match how {
+        .Merge => if p.local == 0 { ("Advance the current branch to the selected commit.", "Fast-forward") } else { ("Keep both histories and create a merge commit on the current branch.", "Merge") }
+        .Squash => ("Stage the combined changes on the current branch for you to review and commit.", "Stage squash")
+        .Rebase => ("Save a backup and replay the current branch onto the selected tip. Only local refs were checked. Continue only if you have never published these commits.", "Rebase unpublished commits")
+    }
+    if p.counted && p.incoming > 0 { v.text_box("effect", explain, .Fill, .Hug, small) }
+    let conflict = !trial.conflicts.is_empty()
+    let paths = if conflict { trial.conflicts.view_of() } else { trial.files.view_of() }
+    if !paths.is_empty() {
+        let size = if a.h < 500.0 { 1u64 } else { 4u64 }
+        let start = std.num.min(a.preview_start, paths.len() - 1)
+        let end = std.num.min(start + size, paths.len())
+        v.row("range", ui.Box { w: .Fill, h: px(28.0), gap: 6.0, align: .Center }) { mut v =>
+            let label = if conflict { "Conflicts" } else { "Changed files" }
+            v.text("files", "${label}   ${start + 1}–${end} of ${paths.len()}", small)
+            v.space()
+            if start > 0 { icon_tap(mut v, "prev", "Previous files", I_UP, 26.0, .PreviewPage { start: start - std.num.min(start, size) }) }
+            if end < paths.len() { icon_tap(mut v, "next", "Next files", I_DOWN, 26.0, .PreviewPage { start: end }) }
+        }
+        let list = v.style(ui.Style { bg: .Some(rgb(BG)), radius: 8.0, pad: ui.Insets.all(7.0) })
+        v.col("files", ui.Box { style: list, w: .Fill, h: .Hug }) { mut v =>
+            for i in start..end {
+                let path = fit(mut v, paths[i].replace("\n", "\\n").replace("\r", "\\r"), w - 24.0, mono(12.0))
+                v.stack("file${i}", ui.Box { w: .Fill, h: px(21.0) }) { mut v =>
+                    ink(mut v, path, 4.0, 0.0, w - 24.0, 21.0, mono(12.0), rgb(if conflict { RED } else { TEXT }))
+                }
+            }
+        }
+    }
+    let reason = p.problem(how)
+    let ready = reason == "" && a.running == 0
+    let state = v.style(ui.Style { font: medium(12.5), color: .Some(rgb(if ready { GREEN } else { AMBER })) })
+    v.text_box("safety", if ready { "No conflicts predicted. Git will recheck before applying." } else if reason != "" { reason.clone() } else { "Waiting for Git." }, .Fill, .Hug, state)
+    v.row("actions", ui.Box { w: .Fill, h: px(32.0), gap: 8.0, align: .Center }) { mut v =>
+        v.space()
+        text_tap(mut v, "cancel", "Cancel", false, true, .Close)
+        if ready { text_tap(mut v, "apply", action, true, true, .ApplyPreview { id: a.preview_id, how }) }
+    }
+}

@@ -1,4 +1,4 @@
-namespace bloodline
+namespace branchfinch
 
 /// A fake 40-digit object name made of one repeated digit.
 fn id(c: str) -> str {

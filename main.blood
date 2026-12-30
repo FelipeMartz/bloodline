@@ -1,8 +1,8 @@
 /// Starts the window and carries messages between it and the workers.
-namespace bloodline
+namespace branchfinch
 
 fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let title = if a.snap.root == "" { "Bloodline" } else { "${repo_name(a.dir)} — Bloodline" }
+    let title = if a.snap.root == "" { "Branchfinch" } else { "${repo_name(a.dir)} — Branchfinch" }
     sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.Size { w: 1360.0, h: 860.0 }, min: .Some(ui.Size { w: 640.0, h: 420.0 }) }
         capacity: 2048
@@ -33,28 +33,12 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if a.toasts != before { cmds.after(std.time.millis(3_500), .ToastDone { id: a.toasts }) }
 }
 
-fn recent_path() -> str needs { std.sys.Env } {
-    match std.sys.Env.var_non_empty("APPDATA") { .Some(d) => std.path.join(std.path.join(d, "bloodline"), "recent.txt"), .None => "" }
-}
-
-fn read_recent() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let out: Vec<str> = []
-    let text = try { std.sys.Fs.read_text(recent_path())? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-    for line in text.split("\n") { if line.trim() != "" { out.push(line.trim()) } }
-    out
-}
-
-/// Puts `dir` first in the list of recent repositories and saves it.
-fn remember(mut list: Vec<str>, dir: str) needs { std.sys.Env, std.sys.Fs } {
-    let next: Vec<str> = [dir.clone()]
-    for d in list { if d != dir && next.len() < 8 { next.push(d.clone()) } }
-    list = move next
-    let path = recent_path()
-    if path == "" { return }
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
-        std.sys.write_text(path, std.text.join(list, "\n"))?
-    } catch { std.sys.IoError { .. } => {} }
+fn launch(mut a: App, args: Vec<str>) needs { std.sys.Fs } {
+    if !args.is_empty() && args[0] == "--pick" { a.browse(a.home.clone()) }
+    else if !args.is_empty() { a.open(args[0]) }
+    else if is_repo(".") { a.open(".") }
+    else if !a.recent.is_empty() { a.open(a.recent[0].clone()) }
+    else { a.browse(a.home.clone()) }
 }
 
 pub fn main() -> u8 {
@@ -65,18 +49,13 @@ fn start() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process
     let a = App {}
     a.now = std.sys.Clock.wall().ns / 1_000_000_000
     a.zone = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 }
-    a.recent = read_recent()
-    let args = std.os.args()
+    let base = settings_base(std.os.target())
+    a.recent = read_recent(base)
     a.home = std.sys.home_dir() ?? ""
-    if !args.is_empty() { a.open(args[0]) }
-    else if is_repo(".") { a.open(".") }
-    else if !a.recent.is_empty() { a.open(a.recent[0].clone()) }
-    else { a.browse(a.home.clone()) }
+    launch(mut a, std.os.args())
     let workers = Workers.start()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    // Windows 10 has the older of the two icon fonts. They share the characters used here.
-    let newer = try { std.sys.Fs.exists("C:/Windows/Fonts/SegoeIcons.ttf")? } catch { std.sys.IoError { .. } => false }
-    r.font(ICON_FACE, if newer { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
+    r.font(ICON_FACE, icon_family())
     loop {
         for ask in a.outbox { workers.send(ask.clone()); a.waiting += 1 }
         a.outbox.clear()
@@ -86,7 +65,7 @@ fn start() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process
         }
         if a.remember {
             a.remember = false
-            remember(mut a.recent, a.dir)
+            remember(mut a.recent, a.dir, base)
         }
         if !r.next(mut a, shell, { _id, s, mut v => draw(s, mut v) }, update) { break }
         a.now = std.sys.Clock.wall().ns / 1_000_000_000
