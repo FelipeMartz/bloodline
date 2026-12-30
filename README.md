@@ -1,10 +1,11 @@
 <h1 align="center">Bloodline</h1>
-<p align="center">A native Git client for Windows that keeps up with huge repositories.</p>
+<p align="center">A native Git client for Windows that keeps up with huge repositories.<br><b>Fully written in <a href="https://github.com/anomalyco/blood">Blood</a>.</b></p>
+<p align="center"><a href="https://felipemartz.github.io/bloodline/">Website</a></p>
 <p align="center"><b>Entirely Hallucinated.</b> A project by <a href="https://github.com/FelipeMartz">FelipeMartz</a>, with every line written by Claude.</p>
 
 ![Bloodline showing a commit graph, branches and the selected commit](docs/img/main.png)
 
-Bloodline is one 2.5 MB program written in [Blood](https://github.com/anomalyco/blood). It draws its own window on the GPU, runs the Git you already have, and has no browser engine, account or telemetry.
+Bloodline is one 2.5 MB program. All 3,600 lines of the app, and its tests, are Blood, with no code in any other language. It draws its own window on the GPU, runs the Git you already have, and has no browser engine, account or telemetry.
 
 ## Speed
 
